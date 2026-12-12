@@ -91,6 +91,19 @@ async def find_on_relayer(api_id, api_hash, session, slug=None, title=None, numb
     return await with_client(api_id, api_hash, session, run)
 
 
+async def resolve_user(api_id, api_hash, session, username):
+    """Telegram ID of the person with this @username, or None (no such person, a bot, a channel). Other errors (network, flood wait) are raised."""
+    async def run(client):
+        try:
+            entity = await client.get_entity(username)
+        except (ValueError, errors.UsernameNotOccupiedError, errors.UsernameInvalidError):
+            return None
+        if not isinstance(entity, types.User) or entity.bot or entity.deleted:
+            return None
+        return int(entity.id)
+    return await with_client(api_id, api_hash, session, run)
+
+
 async def resolve_recipient(client, user_id, *usernames):
     """Use names to obtain an access hash only for the requested Telegram user ID."""
     user_id = int(user_id)

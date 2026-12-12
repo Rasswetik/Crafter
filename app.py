@@ -1950,6 +1950,8 @@ def create_app(config=None):
     install_partner_api(app,db,auth,record,audit)
     from boostup import install_boostup
     install_boostup(app,db,auth,audit,record,bot_settings)
+    from goshan_api import install_goshan_api
+    install_goshan_api(app,db,auth,audit)
     from auctions import install_auctions
 
     def notify_crafter_auction(event, user_id, gift, amount, auction_id=None):
