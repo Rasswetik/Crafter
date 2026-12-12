@@ -35,7 +35,7 @@ def test_withdraw_by_username(client, monkeypatch):
     assert send('order-000000000001', 'nobody_here').json['code'] == 'username_not_found'
     done = send('order-000000000002', '@NewPlayer')
     assert done.status_code == 200, done.json
-    assert done.json['telegram_id'] == '999000111' and done.json['fee'] == '0.4' and done.json['repeat'] is False
+    assert done.json['telegram_id'] == '999000111' and done.json['fee'] == '0.55' and done.json['repeat'] is False
     again = send('order-000000000002', 'newplayer')
     assert again.json['repeat'] is True and again.json['withdrawal_id'] == done.json['withdrawal_id']
     assert send('order-000000000002', 'someone_else').status_code == 409

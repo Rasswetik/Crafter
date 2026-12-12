@@ -19,10 +19,10 @@ Idempotency-Key: order-000000000001
 Content-Type: application/json
 
 {"gift_id": "…", "username": "durov"}</pre>
-<pre>{"ok": true, "withdrawal_id": "gw-…", "status": "queued", "username": "durov", "telegram_id": "…", "fee": "0.4", "repeat": false}</pre>
+<pre>{"ok": true, "withdrawal_id": "gw-…", "status": "queued", "username": "durov", "telegram_id": "…", "fee": "0.55", "repeat": false}</pre>
 <p class="li">• <code>Idempotency-Key</code> — ваш номер заказа: 16–80 символов <code>A–Z a–z 0–9 _ -</code>. Один заказ — один ключ.</p>
 <p class="li">• Нет ответа (обрыв, таймаут) — повторите <b>тот же</b> запрос с <b>тем же</b> ключом: второй отправки не будет, придёт <code>repeat: true</code>.</p>
-<p class="li">• Комиссия <b>0,4 GRAM</b> списывается с баланса аккаунта Goshan Store в Crafter. Баланс держите пополненным.</p>
+<p class="li">• Комиссия <b>0,55 GRAM</b> списывается с баланса аккаунта Goshan Store в Crafter. Баланс держите пополненным.</p>
 <p class="li">• Подарок отправляет релеер Crafter в Telegram.</p>
 <h2>3. Статус выводов</h2>
 <pre>GET /withdrawals</pre>
@@ -35,5 +35,5 @@ Content-Type: application/json
   -d '{"gift_id":"ID_ИЗ_GIFTS","username":"durov"}'</pre>
 <h2>Ошибки</h2>
 <p>Формат: <code>{"ok": false, "error": "текст", "code": "код"}</code>.</p>
-<div class="t"><table><tr><th>HTTP</th><th>code</th><th>Что делать</th></tr><tr><td>400</td><td><code>bad_request</code>, <code>idempotency_required</code></td><td>Исправьте запрос</td></tr><tr><td>401</td><td><code>unauthorized</code></td><td>Неверный или заменённый ключ</td></tr><tr><td>404</td><td><code>gift_not_found</code></td><td>Подарка нет или он уже выводится: <code>GET /gifts</code></td></tr><tr><td>404</td><td><code>username_not_found</code></td><td>Такого @username нет (каналы и боты не подходят)</td></tr><tr><td>409</td><td><code>conflict</code></td><td>Этот Idempotency-Key уже использован для другого вывода</td></tr><tr><td>409</td><td><code>rejected</code></td><td>Причина в <code>error</code> (например, не хватает 0,4 GRAM на комиссию)</td></tr><tr><td>409</td><td><code>not_configured</code></td><td>Аккаунт магазина не задан — напишите администратору Crafter</td></tr><tr><td>429</td><td><code>rate_limited</code></td><td>Подождите 10 секунд</td></tr><tr><td>503</td><td><code>telegram_unavailable</code>, <code>failed</code></td><td>Повторите позже с тем же Idempotency-Key</td></tr></table></div>
+<div class="t"><table><tr><th>HTTP</th><th>code</th><th>Что делать</th></tr><tr><td>400</td><td><code>bad_request</code>, <code>idempotency_required</code></td><td>Исправьте запрос</td></tr><tr><td>401</td><td><code>unauthorized</code></td><td>Неверный или заменённый ключ</td></tr><tr><td>404</td><td><code>gift_not_found</code></td><td>Подарка нет или он уже выводится: <code>GET /gifts</code></td></tr><tr><td>404</td><td><code>username_not_found</code></td><td>Такого @username нет (каналы и боты не подходят)</td></tr><tr><td>409</td><td><code>conflict</code></td><td>Этот Idempotency-Key уже использован для другого вывода</td></tr><tr><td>409</td><td><code>rejected</code></td><td>Причина в <code>error</code> (например, не хватает 0,55 GRAM на комиссию)</td></tr><tr><td>409</td><td><code>not_configured</code></td><td>Аккаунт магазина не задан — напишите администратору Crafter</td></tr><tr><td>429</td><td><code>rate_limited</code></td><td>Подождите 10 секунд</td></tr><tr><td>503</td><td><code>telegram_unavailable</code>, <code>failed</code></td><td>Повторите позже с тем же Idempotency-Key</td></tr></table></div>
 </body></html>
