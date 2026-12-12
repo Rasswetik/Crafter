@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API Goshan Store</title>
+<style>body{margin:0 auto;max-width:760px;padding:24px 16px;background:#0f0f10;color:#eee;font:15px/1.55 system-ui,sans-serif}h1{font-size:26px}h2{font-size:19px;margin-top:30px}
+pre{background:#1a1a1a;border:1px solid #303030;border-radius:14px;padding:14px;overflow:auto;font-size:13px}code{background:#1f1f22;border-radius:6px;padding:1px 5px}
+.li{margin:4px 0}.t{overflow:auto}table{border-collapse:collapse;width:100%}td,th{border-top:1px solid #303030;padding:8px;text-align:left;vertical-align:top}</style></head><body>
+<h1>API Goshan Store: вывод подарка по @username</h1>
+<p>Одна функция: отправить подарок с аккаунта Goshan Store в Crafter любому пользователю Telegram по его <code>@username</code>.</p>
+<p>Получателю <b>не нужно</b> быть зарегистрированным в Crafter.</p>
+<p class="li">• <b>Адрес:</b> <code>{{ base }}</code></p>
+<p class="li">• <b>Ключ:</b> <code>GSH/…</code> (выдаётся отдельно). Заголовок: <code>Authorization: Bearer GSH/…</code></p>
+<p class="li">• Только с сервера. Ключ нельзя вставлять в сайт, мини-приложение или бота на стороне клиента.</p>
+<p class="li">• Не больше {{ limit }} запросов за {{ window }} секунд.</p>
+<h2>1. Список подарков аккаунта</h2>
+<pre>GET /gifts</pre>
+<pre>{"ok": true, "count": 1, "gifts": [{"gift_id": "…", "name": "Lol Pop", "number": 168447, "model": "…", "slug": "LolPop-168447"}]}</pre>
+<h2>2. Вывести подарок человеку</h2>
+<pre>POST /withdraw
+Idempotency-Key: order-000000000001
+Content-Type: application/json
+
+{"gift_id": "…", "username": "durov"}</pre>
+<pre>{"ok": true, "withdrawal_id": "gw-…", "status": "queued", "username": "durov", "telegram_id": "…", "fee": "0.4", "repeat": false}</pre>
+<p class="li">• <code>Idempotency-Key</code> — ваш номер заказа: 16–80 символов <code>A–Z a–z 0–9 _ -</code>. Один заказ — один ключ.</p>
+<p class="li">• Нет ответа (обрыв, таймаут) — повторите <b>тот же</b> запрос с <b>тем же</b> ключом: второй отправки не будет, придёт <code>repeat: true</code>.</p>
+<p class="li">• Комиссия <b>0,4 GRAM</b> списывается с баланса аккаунта Goshan Store в Crafter. Баланс держите пополненным.</p>
+<p class="li">• Подарок отправляет релеер Crafter в Telegram.</p>
+<h2>3. Статус выводов</h2>
+<pre>GET /withdrawals</pre>
+<p><code>status</code>: <code>queued</code> — в очереди, <code>confirmed</code> — отправлен, <code>failed</code> — не отправлен (подарок вернулся на аккаунт, комиссия возвращена). <code>text</code> и <code>reason</code> — пояснение по-русски.</p>
+<h2>Пример</h2>
+<pre>curl -X POST {{ base }}/withdraw \
+  -H "Authorization: Bearer $GOSHAN_KEY" \
+  -H "Idempotency-Key: order-000000000001" \
+  -H "Content-Type: application/json" \
+  -d '{"gift_id":"ID_ИЗ_GIFTS","username":"durov"}'</pre>
+<h2>Ошибки</h2>
+<p>Формат: <code>{"ok": false, "error": "текст", "code": "код"}</code>.</p>
+<div class="t"><table><tr><th>HTTP</th><th>code</th><th>Что делать</th></tr><tr><td>400</td><td><code>bad_request</code>, <code>idempotency_required</code></td><td>Исправьте запрос</td></tr><tr><td>401</td><td><code>unauthorized</code></td><td>Неверный или заменённый ключ</td></tr><tr><td>404</td><td><code>gift_not_found</code></td><td>Подарка нет или он уже выводится: <code>GET /gifts</code></td></tr><tr><td>404</td><td><code>username_not_found</code></td><td>Такого @username нет (каналы и боты не подходят)</td></tr><tr><td>409</td><td><code>conflict</code></td><td>Этот Idempotency-Key уже использован для другого вывода</td></tr><tr><td>409</td><td><code>rejected</code></td><td>Причина в <code>error</code> (например, не хватает 0,4 GRAM на комиссию)</td></tr><tr><td>409</td><td><code>not_configured</code></td><td>Аккаунт магазина не задан — напишите администратору Crafter</td></tr><tr><td>429</td><td><code>rate_limited</code></td><td>Подождите 10 секунд</td></tr><tr><td>503</td><td><code>telegram_unavailable</code>, <code>failed</code></td><td>Повторите позже с тем же Idempotency-Key</td></tr></table></div>
+</body></html>
