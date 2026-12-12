@@ -1,5 +1,68 @@
 /* Floating product and offer sheets: keep a visible gap above the bottom
    safe area, rounded on all four corners and scrollable under a mobile keyboard. */
+.withdrawal-receipt {
+  --receipt-muted:#b7c4d2;
+  --receipt-blue:#8acbff;
+  --receipt-plane:#315b80;
+  --receipt-green:#9df2c9;
+  --receipt-check-bg:#215348;
+  display:grid;
+  justify-items:center;
+  padding:0 10px 4px;
+  text-align:center;
+}
+.withdrawal-receipt-art {display:block;width:min(184px,100%);height:auto;overflow:visible}
+.withdrawal-receipt-halo {fill:var(--receipt-blue);opacity:.11}
+.withdrawal-receipt-ring {fill:none;stroke:var(--receipt-blue);stroke-width:1;opacity:.38}
+.withdrawal-receipt-orbit {
+  fill:none;stroke:var(--receipt-blue);stroke-width:1.6;stroke-linecap:round;
+  stroke-dasharray:1;animation:withdrawal-trace 480ms ease-out both;
+}
+.withdrawal-receipt-plane {
+  fill:var(--receipt-plane);stroke:var(--receipt-blue);stroke-width:2;
+  stroke-linecap:round;stroke-linejoin:round;
+  animation:withdrawal-plane 520ms cubic-bezier(.18,.72,.24,1) both;
+}
+.withdrawal-receipt-plane path+path {fill:none}
+.withdrawal-receipt-spark {
+  fill:none;stroke:var(--receipt-blue);stroke-width:1.7;stroke-linecap:round;
+  animation:withdrawal-appear 300ms 230ms ease-out both;
+}
+.withdrawal-receipt-dot {fill:var(--receipt-green)}
+.withdrawal-receipt-mark {
+  transform-box:fill-box;transform-origin:center;
+  animation:withdrawal-mark 320ms 290ms cubic-bezier(.18,.76,.25,1.3) both;
+}
+.withdrawal-receipt-mark circle {fill:var(--receipt-check-bg);stroke:var(--receipt-green);stroke-width:1.4}
+.withdrawal-receipt-mark path {
+  fill:none;stroke:var(--receipt-green);stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;
+  stroke-dasharray:1;animation:withdrawal-trace 250ms 420ms ease-out both;
+}
+.withdrawal-receipt h3 {margin:3px 0 0;font-size:clamp(20px,5vw,25px);line-height:1.2;letter-spacing:-.025em}
+.withdrawal-receipt-name {margin:7px 0 0;color:var(--receipt-muted);font-size:14px;overflow-wrap:anywhere}
+.withdrawal-receipt details {
+  width:100%;margin:16px 0 13px;border:1px solid #8794a544;border-radius:14px;
+  color:var(--receipt-muted);text-align:left;
+}
+.withdrawal-receipt summary {padding:10px 13px;cursor:pointer;font-size:13px;font-weight:600}
+.withdrawal-receipt details p {margin:0;padding:0 13px 12px;font-size:13px;line-height:1.55}
+.withdrawal-receipt > button {width:100%;min-height:44px}
+html[data-crafter-theme="light"] .withdrawal-receipt {
+  --receipt-muted:#4f6275;
+  --receipt-blue:#216cad;
+  --receipt-plane:#d7eaff;
+  --receipt-green:#18664b;
+  --receipt-check-bg:#ddf6e8;
+}
+@keyframes withdrawal-trace {from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes withdrawal-plane {from{opacity:0;transform:translate(-17px,12px)}to{opacity:1;transform:none}}
+@keyframes withdrawal-appear {from{opacity:0}to{opacity:1}}
+@keyframes withdrawal-mark {from{opacity:0;transform:scale(.62)}to{opacity:1;transform:scale(1)}}
+@media (prefers-reduced-motion: reduce) {
+  .withdrawal-receipt-art * {animation:none}
+}
+html[data-crafter-animations="off"] .withdrawal-receipt-art * {animation:none}
+
 #sheet.purchase-sheet[open],
 #sheet.offer-sheet[open] {
   position:fixed;
@@ -239,4 +302,27 @@
 }
 #sheet.purchase-sheet .gift-detail-tools .gift-send-tool:disabled {
   opacity:.38!important;cursor:default!important;
+}
+
+#sheet[data-purchase-pending] .sheet-head .close { opacity: .35; cursor: wait; }
+#sheet[data-purchase-pending] #buy-gift { cursor: wait; }
+#sheet[data-purchase-pending] #buy-gift > span:first-child {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .45rem;
+}
+#sheet[data-purchase-pending] #buy-gift > span:first-child::before {
+    content: '';
+    width: .84rem;
+    aspect-ratio: 1;
+    flex: none;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: gift-purchase-spinner .75s linear infinite;
+}
+@keyframes gift-purchase-spinner { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+    #sheet[data-purchase-pending] #buy-gift > span:first-child::before { animation: none; }
 }

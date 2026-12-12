@@ -11,7 +11,9 @@ from decimal import Decimal
 
 from flask import abort, g, request
 
-FEE_GRAM = Decimal('0.4')
+FEE_GRAM = Decimal('0.55')
+FEE_TEXT = '0,55 GRAM'
+RELAYER_STARS_SHORTAGE = 'У релеера не хватает звёзд для передачи'
 _TELEGRAM_NFT = re.compile(r'^https://(?:t\.me|telegram\.me)/nft/[a-z0-9]+-[1-9][0-9]*$', re.I)
 
 
@@ -45,8 +47,8 @@ def install_gift_withdrawals(app, db, auth, record, audit):
         row=db().execute('SELECT balance FROM demo_accounts WHERE user_id=?',(uid,)).fetchone()
         current=Decimal(str(row['balance'])) if row else Decimal('0')
         if current < FEE_GRAM:
-            abort(409,description='Для вывода необходимо 0,4 GRAM на балансе Crafter' if receipt_user==uid
-                  else 'Для оплаты вывода получателю необходимо 0,4 GRAM на балансе Crafter')
+            abort(409,description='Для вывода необходимо '+FEE_TEXT+' на балансе Crafter' if receipt_user==uid
+                  else 'Для оплаты вывода получателю необходимо '+FEE_TEXT+' на балансе Crafter')
         after=current-FEE_GRAM
         db().execute('INSERT INTO demo_accounts(user_id,balance) VALUES(?,?) '
                      'ON CONFLICT(user_id) DO UPDATE SET balance=excluded.balance',
@@ -122,12 +124,14 @@ def install_gift_withdrawals(app, db, auth, record, audit):
                 payload['paid_by']=payer
             if receiver_id is not None and receiver_id!=uid:
                 payload['to_other']=True                    # sent to somebody else's account: the owner is not told «sent to you»
+                payload['recipient']={'id':receiver_id,'username':payload['receiver_username']}
             db().execute('INSERT INTO gift_withdrawals VALUES(?,?,?,?,?,?,?,?)',
                          (wid,uid,gift_id,json.dumps(payload,ensure_ascii=False),
                           'queued',now,now,reason[:500]))
             db().execute("UPDATE inventory SET status='withdrawing' "
                          "WHERE user_id=? AND nft_id=? AND status='unlisted'",(uid,gift_id))
-            record('gift_withdraw_requested',payload)
+            # history: «Отправка подарка в Telegram @…» when it goes to somebody else, otherwise the ordinary withdrawal request
+            record('transfer_withdraw_requested' if payload.get('to_other') else 'gift_withdraw_requested',payload)
         return {'id':wid,'status':'queued','mode':'auto' if auto_now else 'manual','fee_gram':str(FEE_GRAM),
                 'balance':str(after)}
 
@@ -135,6 +139,8 @@ def install_gift_withdrawals(app, db, auth, record, audit):
     app.extensions['crafter_nft_can_withdraw']=can_withdraw
     app.extensions['crafter_nft_debit_fee']=debit_fee
     app.extensions['crafter_nft_refund_fee']=refund_fee
+    app.extensions['crafter_nft_withdrawal_problem']=withdrawal_problem
+    app.extensions['crafter_nft_fee']=lambda: FEE_GRAM
 
 
     @app.post('/api/gifts/withdraw')
@@ -199,17 +205,24 @@ def install_gift_withdrawals(app, db, auth, record, audit):
         auto_on = bool(app.extensions.get('crafter_auto_nft_enabled') and app.extensions['crafter_auto_nft_enabled']())
         out = []
         for row in db().execute('SELECT id,gift_id,payload,status,note,created,updated FROM gift_withdrawals WHERE user_id=? ORDER BY created DESC LIMIT 30', (uid,)):
-            gift = json.loads(row['payload']).get('gift', {})
+            entry = json.loads(row['payload'])
+            gift = entry.get('gift', {})
             auto = auto_state(row['id'])
             if row['status'] == 'queued':
                 if auto and auto['stage'] == 'review':
                     text = 'Заявка передана администратору на проверку'
+                elif auto and auto['stage'] == 'transfer' and int(auto.get('retry_at') or 0) > time.time():
+                    # Telegram does not let the relayer send the gift yet: the player sees when it will go out
+                    left = max(1, (int(auto['retry_at']) - int(time.time()) + 59) // 60)
+                    text = ('Подарок на релейере. Telegram разрешит передачу через ' +
+                            (str(left) + ' мин' if left < 120 else str(round(left / 60)) + ' ч') + ', затем он уйдёт автоматически')
                 elif auto:
                     text = auto['stage_label']
                 else:
                     text = 'Заявка принята и ждёт автоматической обработки' if auto_on else 'Заявка принята и ждёт обработки администратором'
             else:
-                text = {'confirmed': ('Подарок передан в ваш Thermos: откройте бота @thermos → «Мои подарки» и выведите его в Telegram' if str(row['note']).startswith('thermos-assign') else 'Подарок отправлен вам в Telegram'), 'failed': 'Вывод не выполнен, подарок возвращён в инвентарь'}.get(row['status'], row['status'])
+                sent_to = ('Подарок отправлен в Telegram @' + entry['receiver_username']) if entry.get('to_other') and entry.get('receiver_username') else 'Подарок отправлен вам в Telegram'
+                text = {'confirmed': ('Подарок передан в ваш Thermos: откройте бота @thermos → «Мои подарки» и выведите его в Telegram' if str(row['note']).startswith('thermos-assign') else sent_to), 'failed': 'Вывод не выполнен, подарок возвращён в инвентарь'}.get(row['status'], row['status'])
             busy = bool(auto and auto['stage'] in ('portal_sending', 'transfer_sending'))
             out.append({'id': row['id'], 'kind': 'nft', 'gift_id': row['gift_id'], 'name': gift.get('name'), 'number': gift.get('number'),
                         'can_cancel': row['status'] == 'queued' and not busy,
@@ -261,6 +274,7 @@ def install_gift_withdrawals(app, db, auth, record, audit):
 
     def finalize_withdrawal(wid, decision, note):
         """Shared by the admin resolve endpoint and the automatic relayer pipeline."""
+        refunded = False
         with db():
             db().execute('BEGIN IMMEDIATE')
             row = db().execute('SELECT * FROM gift_withdrawals WHERE id=?', (wid,)).fetchone()
@@ -275,23 +289,48 @@ def install_gift_withdrawals(app, db, auth, record, audit):
                                  (owner, row['gift_id'])).fetchone()
             if not owned or owned['status'] != 'withdrawing':
                 abort(409, description='Статус подарка изменился. Требуется ручная проверка.')
+            to_other = bool(data.get('to_other'))
+            receiver_id = data.get('receiver_user_id')
+            recipient = {'id': receiver_id, 'username': data.get('receiver_username') or ''} if to_other else None
+            sender_row = db().execute('SELECT name,username FROM users WHERE id=?', (owner,)).fetchone()
+            sender = {'name': (sender_row['name'] if sender_row else '') or '', 'username': (sender_row['username'] if sender_row else '') or ''}
             if decision == 'confirmed':
                 db().execute("DELETE FROM inventory WHERE user_id=? AND nft_id=? AND status='withdrawing'",
                              (owner, row['gift_id']))
-                record('withdraw', {'gift': gift, 'receiver_user_id': data['receiver_user_id'],
-                                    'confirmation': note}, uid=owner)
+                if to_other:
+                    # the sender: «Подарок отправлен в Telegram» to whom; the receiver (when they use Crafter): «Подарок получен в Telegram» from whom
+                    record('transfer_withdraw', {'gift': gift, 'recipient': recipient, 'receiver_user_id': receiver_id,
+                                                 'receiver_username': recipient['username'], 'confirmation': note}, uid=owner)
+                    if db().execute('SELECT 1 FROM users WHERE id=?', (receiver_id,)).fetchone():
+                        record('gift_received_telegram', {'gift': gift, 'sender': sender, 'confirmation': note}, uid=receiver_id)
+                else:
+                    record('withdraw', {'gift': gift, 'receiver_user_id': data['receiver_user_id'],
+                                        'confirmation': note}, uid=owner)
             else:
                 db().execute("UPDATE inventory SET status='unlisted' WHERE user_id=? AND nft_id=? AND status='withdrawing'",
                              (owner, row['gift_id']))
-                if refund_fee(owner,wid):
-                    record('nft_withdraw_fee_refunded',{'withdrawal_id':wid,'amount':str(FEE_GRAM)},uid=owner)
-                record('gift_withdraw_failed', {'gift': gift, 'reason': note}, uid=owner)
+                refunded = refund_fee(owner,wid)
+                if refunded:
+                    record('nft_withdraw_fee_refunded',{'withdrawal_id':wid,'amount':data.get('fee_gram') or str(FEE_GRAM)},uid=owner)
+                failed = {'gift': gift, 'reason': note}
+                if recipient:
+                    failed['recipient'] = recipient
+                record('gift_withdraw_failed', failed, uid=owner)
             db().execute('UPDATE gift_withdrawals SET status=?,updated=?,note=? WHERE id=?',
                          (decision, int(time.time()), note, wid))
         audit('NFT withdrawal ' + wid + ' marked ' + decision)      # outside the transaction: audit() commits, which PostgreSQL forbids inside it
         tell = app.extensions.get('crafter_notify_withdrawal')
-        if tell and not (data.get('to_other') and decision == 'confirmed'):
-            tell(owner, gift, decision == 'confirmed', '' if decision == 'confirmed' else note, 'thermos' if str(note).startswith('thermos-assign') else '')
+        if tell and to_other and decision == 'confirmed':
+            # both sides learn about it: the sender gets the receipt, the receiver is told who sent the gift
+            tell(owner, gift, True, '', 'sent_to_other', recipient['username'])
+            if receiver_id:
+                tell(receiver_id, gift, True, '', 'received', sender['username'])
+        elif tell:
+            via = 'thermos' if str(note).startswith('thermos-assign') else ''
+            if decision == 'failed' and note == RELAYER_STARS_SHORTAGE:
+                via = 'relayer-stars-refunded' if refunded else 'relayer-stars'
+                gift = {**gift, 'id': row['gift_id']}
+            tell(owner, gift, decision == 'confirmed', '' if decision == 'confirmed' else note, via)
 
     app.extensions['crafter_gift_withdrawal_finalize'] = finalize_withdrawal
 

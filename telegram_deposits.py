@@ -1,7 +1,7 @@
-"""Telegram NFT deposit monitor: read-only MTProto account, durable encrypted session.
+"""Telegram NFT deposit monitor with a durable encrypted MTProto session.
 
-The worker only observes received collectible gifts. It NEVER transfers,
-converts, sells or otherwise acts on gifts in the Telegram account.
+The monitor reads received gifts and can send an onboarding reminder. It never
+transfers, converts or sells gifts in the Telegram account.
 """
 import asyncio
 import json
@@ -109,10 +109,78 @@ def telegram_network_report():
     return report
 
 
-async def with_client(api_id, api_hash, session, operation, connect_retries=1):
+LOGIN_ERRORS = {
+    'PhoneNumberInvalidError': 'Telegram не принял номер. Проверьте формат: +79990000000',
+    'PhoneNumberBannedError': 'Этот номер заблокирован в Telegram',
+    'PhoneNumberUnoccupiedError': 'На этот номер не зарегистрирован аккаунт Telegram',
+    'PhoneNumberFloodError': 'Слишком много запросов кода на этот номер. Подождите несколько часов',
+    'ApiIdInvalidError': 'Telegram не принял API ID / API Hash. Проверьте их на my.telegram.org',
+    'ApiIdPublishedFloodError': 'Эти API ID / API Hash опубликованы и заблокированы Telegram. Создайте свои на my.telegram.org',
+    'PhoneCodeInvalidError': 'Неверный код. Проверьте цифры и введите снова',
+    'PhoneCodeEmptyError': 'Введите код Telegram',
+    'PhoneCodeExpiredError': 'Код устарел (возможно, запрошен новый). Запросите код заново',
+    'PhoneCodeHashEmptyError': 'Вход сброшен. Запросите код заново',
+    'SendCodeUnavailableError': 'Telegram больше не может переотправить код. Начните вход заново позже',
+    'AuthRestartError': 'Telegram попросил начать вход заново. Запросите код ещё раз',
+    'PasswordHashInvalidError': 'Неверный пароль двухэтапной проверки',
+    'PhonePasswordFloodError': 'Слишком много попыток пароля. Подождите и попробуйте позже',
+    'AuthKeyUnregisteredError': 'Сессия недействительна: Telegram её не узнаёт',
+    'SessionRevokedError': 'Сессия отозвана в Telegram (её завершили на другом устройстве)',
+    'AuthKeyDuplicatedError': 'Сессия используется одновременно в другом месте, Telegram её отозвал',
+}
+
+CODE_DESTINATIONS = {
+    'SentCodeTypeApp': 'в приложение Telegram — чат «Telegram» на устройстве, где этот аккаунт уже открыт',
+    'SentCodeTypeSms': 'по SMS', 'SentCodeTypeFirebaseSms': 'по SMS', 'SentCodeTypeSmsWord': 'по SMS (слово)',
+    'SentCodeTypeSmsPhrase': 'по SMS (фраза)', 'SentCodeTypeCall': 'голосовым звонком',
+    'SentCodeTypeFlashCall': 'сброс-звонком', 'SentCodeTypeMissedCall': 'пропущенным звонком — код это последние цифры номера',
+    'SentCodeTypeFragmentSms': 'через Fragment', 'SentCodeTypeEmailCode': 'на email аккаунта',
+}
+
+
+def telegram_error_text(error):
+    """Human-readable reason of a failed Telegram login step (the class name is enough to tell them apart)."""
+    name = type(error).__name__
+    if name == 'FloodWaitError' or name == 'FloodPremiumWaitError':
+        seconds = int(getattr(error, 'seconds', 0) or 0)
+        wait = ('%d мин.' % max(1, round(seconds / 60))) if seconds >= 90 else ('%d с' % seconds)
+        return 'Telegram временно ограничил вход для этого номера/API. Подождите ' + wait
+    if name in LOGIN_ERRORS:
+        return LOGIN_ERRORS[name]
+    if isinstance(error, (TimeoutError, ConnectionError, OSError, asyncio.TimeoutError)):
+        return 'Сервер не дождался ответа Telegram (сеть). Подождите минуту и повторите — код не запрашивайте повторно, если он уже пришёл'
+    if isinstance(error, ValueError) and str(error):
+        return str(error)[:200]
+    return 'Ошибка Telegram: ' + name
+
+
+# The IPv6 addresses of the Telegram data centres. From this server the IPv4 addresses of DC 5 lose about every seventh connection
+# (the relayer then failed with TimeoutError), while IPv6 answers every time. CRAFTER_TELEGRAM_IPV6=0 turns it off.
+TELEGRAM_DC_IPV6 = {1: '2001:b28:f23d:f001::a', 2: '2001:67c:4e8:f002::a', 3: '2001:b28:f23d:f003::a',
+                    4: '2001:67c:4e8:f004::a', 5: '2001:b28:f23f:f005::a'}
+
+
+def telegram_ipv6():
+    import os
+    return os.getenv('CRAFTER_TELEGRAM_IPV6', '1') != '0' and not telegram_proxy()
+
+
+def telegram_client(session, api_id, api_hash, **options):
+    """A Telethon client that reaches Telegram over IPv6 when the server can (the session keeps its data centre and key, only the address changes)."""
+    ipv6 = telegram_ipv6()
+    client = TelegramClient(StringSession(session), api_id, api_hash, proxy=telegram_proxy(), use_ipv6=ipv6, **options)
+    if ipv6:
+        dc = client.session.dc_id or 2
+        address = TELEGRAM_DC_IPV6.get(dc)
+        if address and ':' not in str(client.session.server_address or ''):
+            client.session.set_dc(dc, address, 443)
+    return client
+
+
+async def with_client(api_id, api_hash, session, operation, connect_retries=3, flood_sleep=60):
     # connect_retries only repeats the connection handshake; requests are never repeated (request_retries=1)
-    client = TelegramClient(StringSession(session), api_id, api_hash, proxy=telegram_proxy(),
-                            connection_retries=connect_retries, request_retries=1, timeout=12)
+    client = telegram_client(session, api_id, api_hash, connection_retries=connect_retries, request_retries=1, timeout=10,
+                             flood_sleep_threshold=flood_sleep)
     await client.connect()
     try:
         return await operation(client)
@@ -276,6 +344,19 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
         env = bool(os.getenv('TELEGRAM_API_ID') and os.getenv('TELEGRAM_API_HASH'))
         return bool(session_key()) and (stored or env)
 
+    def login_state(c):
+        """What the admin page needs to draw the phone login: step, masked phone, where the code went, resend timer."""
+        p = c.get('pending') or {}
+        now = time.time()
+        if c.get('session') or not p.get('hash') or now - int(p.get('created', 0)) > 600:
+            return {'step': 'phone'}
+        phone = str(p.get('phone') or '')
+        masked = phone[:3] + ' ••• ' + phone[-4:-2] + ' ' + phone[-2:] if len(phone) > 7 else phone
+        return {'step': 'password' if p.get('password_required') else 'code', 'phone': masked,
+                'destination': p.get('destination', ''), 'password_hint': p.get('password_hint', ''),
+                'resend_in': max(0, int(p.get('sent', p.get('created', 0))) + int(p.get('resend_after', 60)) - int(now)),
+                'expires_in': max(0, int(p.get('created', 0)) + 600 - int(now))}
+
     def status():
         c = config()
         mon = db().execute('SELECT last_scan,last_error,lease_until FROM telegram_gift_monitor WHERE id=1').fetchone()
@@ -291,16 +372,46 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
             account_id=c.get('account_id'), account_name=c.get('account_name', ''),
             account_username=c.get('account_username', ''),
             baseline_done=bool(c.get('baseline_done')),
-            phone_pending=bool(c.get('pending') and int(c['pending'].get('created', 0)) > time.time() - 600),
+            phone_pending=bool(c.get('pending') and c['pending'].get('hash')
+                               and int(c['pending'].get('created', 0)) > time.time() - 600),
+            login=login_state(c),
+            readiness=relayer_readiness(c),
             last_scan=mon['last_scan'] if mon else 0,
             last_error=mon['last_error'] if mon else '',
             checking=bool(mon and mon['lease_until'] > time.time()),
             totals=counts,
         )
 
+    def relayer_start_hint(uid, gift, bot_url):
+        from relayer_transfer import TransferRejected, resolve_recipient, saved_gifts
+
+        user = db().execute('SELECT username FROM users WHERE id=?', (uid,)).fetchone()
+        username = user['username'] if user else ''
+        label = escape(f"{gift['name']} #{gift['number']}")
+        link = escape(bot_url, quote=True)
+        text = (f'🎁 <b>Crafter получил ваш подарок</b>\n\n{label} уже у релейера.\n\n'
+                f'Откройте <a href="{link}">бот Crafter</a> и нажмите <b>Старт</b> '
+                'или отправьте <code>/start</code>. Бот пришлёт кнопки, чтобы вы могли выбрать, куда отправить подарок.')
+
+        async def send(client):
+            try:
+                peer = await resolve_recipient(client, uid, username)
+            except TransferRejected:
+                # The gifts response can supply the access hash of a sender unknown to this session.
+                await saved_gifts(client)
+                peer = await resolve_recipient(client, uid, username)
+            await client.send_message(peer, text, parse_mode='html', link_preview=False)
+
+        try:
+            api_id, api_hash, session, _account = relayer_credentials()
+            asyncio.run(with_client(api_id, api_hash, session, send, connect_retries=1, flood_sleep=0))
+        except Exception as error:
+            app.logger.warning('Relayer start reminder failed for %s: %s', gift.get('telegram_slug'), type(error).__name__)
+
+    app.extensions['crafter_relayer_start_hint'] = relayer_start_hint
+
     def notify(uid, gift):
-        """ONE message about a deposit: the question «Куда отправить подарок?» of BoostUp when it is on, otherwise the standard message.
-        Never repeated: when Telegram does not answer, the message may already be delivered."""
+        """Use the BoostUp choice when enabled, or send the standard inventory notice."""
         hook = app.extensions.get('crafter_deposit_notify')          # BoostUp: «Куда отправить подарок?» instead of the standard message
         if hook:
             try:
@@ -350,7 +461,7 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
                          ('relayer:held', json.dumps(holds), int(time.time())))
         # Baseline: items already owned when monitoring is first enabled are not deposits.
         baseline = not c.get('baseline_done')
-        added = []
+        added, hints = [], []
         seen = 0
         for entry in sorted(received, key=lambda x: getattr(x, 'date', 0) or 0):
             if getattr(entry, 'refunded', False):
@@ -369,8 +480,18 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
                 db().execute('BEGIN IMMEDIATE')
                 # One gift can arrive many times (it is withdrawn and sent again): every arrival is an event of its own, told apart by its date.
                 plain, arrival = gift['telegram_slug'], gift['telegram_slug'] + '@' + str(received_at)
-                known = db().execute('SELECT slug,received,processed FROM telegram_gift_receipts WHERE slug IN (?,?)', (plain, arrival)).fetchall()
+                known = db().execute('SELECT slug,received,processed,status,sender_id FROM telegram_gift_receipts WHERE slug IN (?,?)',
+                                     (plain, arrival)).fetchall()
                 if any(row['slug'] == arrival or int(row['received']) == received_at or int(row['processed']) + 2 >= received_at for row in known):
+                    waiting = next((row for row in known if int(row['received']) == received_at and
+                                    row['status'] == 'unmatched' and row['sender_id'] == sender), None)
+                    if (waiting and sender is not None and
+                            db().execute('SELECT 1 FROM users WHERE id=?', (sender,)).fetchone() and
+                            not db().execute('SELECT 1 FROM inventory WHERE nft_id=? LIMIT 1', (gift['id'],)).fetchone()):
+                        db().execute("UPDATE telegram_gift_receipts SET status='credited',recipient_id=?,processed=? WHERE slug=?",
+                                     (sender, int(time.time()), waiting['slug']))
+                        credit_deposit(sender, gift)
+                        added.append((sender, gift))
                     continue                                    # this very arrival was handled before
                 key = arrival if known else plain
                 # A sender without a verified numeric Telegram ID cannot be attributed.
@@ -404,11 +525,10 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
                                   ON CONFLICT(slug) DO UPDATE SET sender_id=excluded.sender_id,payload=excluded.payload,received=excluded.received""",
                                  (plain, sender, json.dumps(gift), received_at))
                 if recipient:
-                    db().execute('INSERT INTO inventory(user_id,nft_id,payload,status) VALUES(?,?,?,?)',
-                                 (recipient, gift['id'], json.dumps(gift), 'unlisted'))
-                    record('gift_received', dict(gifts=[gift], sender={'name': 'Telegram deposit',
-                           'username': ''}, telegram=True), uid=recipient)
+                    credit_deposit(recipient, gift)
                     added.append((recipient, gift))
+                elif status_code == 'unmatched':
+                    hints.append((sender, gift))
         if baseline:
             c['baseline_done'] = True
             save(c)
@@ -421,7 +541,14 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
                     notify(uid, gift)
                 except Exception:
                     app.logger.warning('Telegram NFT deposit notification failed for gift %s', gift['telegram_slug'])
-        if added and not app.config.get('TESTING'):
+            hint = app.extensions.get('crafter_boostup_start_hint')
+            for uid, gift in hints:
+                if hint:
+                    try:
+                        hint(uid, gift)
+                    except Exception:
+                        app.logger.warning('Telegram NFT start reminder failed for gift %s', gift['telegram_slug'])
+        if (added or hints) and not app.config.get('TESTING'):
             def tell_later():                                   # the messages go out in the background: a slow Telegram does not hold the next scan
                 with app.app_context():
                     tell()
@@ -429,6 +556,12 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
         else:
             tell()
         return dict(ok=True, scanned=seen, credited=len(added), initial_baseline=baseline)
+
+    def credit_deposit(uid, gift):
+        db().execute("INSERT INTO inventory(user_id,nft_id,payload,status) VALUES(?,?,?,'unlisted')",
+                     (uid, gift['id'], json.dumps(gift)))
+        record('gift_received', dict(gifts=[gift], sender={'name': 'Telegram deposit',
+               'username': ''}, telegram=True), uid=uid)
 
     def run_scan():
         now = int(time.time())
@@ -519,36 +652,186 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
         audit('Telegram relayer credentials or notification settings updated')
         return {'ok': True, **status()}
 
+    login_lock = threading.Lock()   # one worker (gunicorn.conf.py): no two login requests to Telegram at once
+
+    def login_failed(step, error):
+        app.logger.warning('Relayer login %s failed: %s', step, type(error).__name__)
+        return telegram_error_text(error)
+
+    def sent_details(sent):
+        kind = type(getattr(sent, 'type', None)).__name__
+        if kind == 'SentCodeTypeSetUpEmailRequired':
+            raise ValueError('Telegram требует сначала привязать email ко входу. Откройте этот аккаунт в официальном приложении, '
+                             'привяжите email в настройках (Конфиденциальность → Email для входа) и повторите')
+        return dict(hash=sent.phone_code_hash, destination=CODE_DESTINATIONS.get(kind, 'способом Telegram (' + kind + ')'),
+                    resend_after=max(30, min(int(getattr(sent, 'timeout', 0) or 60), 300)), sent=int(time.time()))
+
     @app.post('/api/admin/telegram-deposits/send-code')
     @auth(admin=True)
     def send_code():
+        """Request a login code. With resend=true the SAME login asks Telegram for the code again (it may switch to SMS);
+        a fresh request would invalidate the code already received."""
         api_id, api_hash = credentials()
         cipher()
-        phone = str((request.get_json(silent=True) or {}).get('phone', '')).strip()
-        if not re.fullmatch(r'\+[1-9]\d{6,14}', phone):
-            abort(400, description='Укажите номер в формате +79990000000')
-        c = config()
-        p = c.get('pending') or {}
-        if int(p.get('created', 0)) > time.time() - 60:
-            abort(429, description='Повторный запрос кода доступен через минуту')
-
-        async def request_code(client):
-            sent = await client.send_code_request(phone)
-            return sent.phone_code_hash, client.session.save()
+        body = request.get_json(silent=True) or {}
+        resend = bool(body.get('resend'))
+        if not login_lock.acquire(blocking=False):
+            abort(429, description='Код уже запрашивается — дождитесь ответа')
         try:
-            phone_hash, session = asyncio.run(with_client(api_id, api_hash, '', request_code))
+            c = config()
+            if c.get('session'):
+                abort(409, description='Relayer уже подключён. Сначала сбросьте его')
+            p = c.get('pending') or {}
+            state = login_state(c)
+            if resend:
+                if state['step'] == 'phone':
+                    abort(409, description='Вход не начат или истёк. Запросите код заново')
+                if state['resend_in'] > 0:
+                    abort(429, description='Повторная отправка будет доступна через %d с' % state['resend_in'])
+
+                async def again(client):
+                    return await client(functions.auth.ResendCodeRequest(p['phone'], p['hash']))
+                try:
+                    sent = asyncio.run(with_client(api_id, api_hash, decrypt(p['session']), again,
+                                                   connect_retries=3, flood_sleep=0))
+                    p.update(sent_details(sent))
+                except Exception as error:
+                    abort(502, description=login_failed('resend', error))
+                c['pending'] = p
+                save(c)
+                audit('Telegram deposit login code resent')
+                return {'ok': True, 'step': 'code', **status()}
+
+            phone = re.sub(r'[\s()\-]', '', str(body.get('phone', '')))
+            if not re.fullmatch(r'\+[1-9]\d{6,14}', phone):
+                abort(400, description='Укажите номер в формате +79990000000')
+            if state['step'] != 'phone' and state['resend_in'] > 0:
+                abort(429, description='Код уже отправлен. Новый можно запросить через %d с — или отмените вход' % state['resend_in'])
+
+            async def request_code(client):
+                sent = await client.send_code_request(phone)
+                return sent, client.session.save()
+            try:
+                sent, session = asyncio.run(with_client(api_id, api_hash, '', request_code, connect_retries=3, flood_sleep=0))
+                details = sent_details(sent)
+            except Exception as error:
+                abort(502, description=login_failed('send-code', error))
+            c['pending'] = dict(phone=phone, session=encrypt(session), created=int(time.time()),
+                                password_required=False, **details)
+            save(c)
+            audit('Telegram deposit login code requested')
+            return {'ok': True, 'step': 'code', **status()}
+        finally:
+            login_lock.release()
+
+    # QR login: a background thread keeps ONE MTProto connection open while the admin scans the code with a phone where the
+    # account is signed in (Settings → Devices → Link Desktop Device). No code is sent, so nothing can get lost on the way.
+    qr = {'status': 'idle', 'url': '', 'expires': 0, 'error': '', 'cancel': False, 'thread': None, 'until': 0}
+
+    def system_audit(action):
+        """audit() takes the admin from the request; background threads have none, so they write in the name of the system (0)."""
+        try:
+            db().execute('INSERT INTO audit(actor,action,created) VALUES(?,?,?)', (0, action, int(time.time())))
+            db().commit()
         except Exception:
-            abort(502, description='Не удалось отправить код Telegram')
-        c['pending'] = dict(phone=phone, hash=phone_hash, session=encrypt(session),
-                            created=int(time.time()), password_required=False)
+            app.logger.info('Relayer: %s', action)
+
+    def qr_finish(client_session, profile):
+        with app.app_context():
+            c = config()
+            c.update(session=encrypt(client_session), account_id=profile['id'], account_name=profile['name'],
+                     account_username=profile['username'], baseline_done=False)
+            c.pop('pending', None)
+            save(c)
+            system_audit('Telegram deposit account connected by QR')
+
+    def qr_worker(api_id, api_hash):
+        async def run():
+            client = telegram_client('', api_id, api_hash, connection_retries=3, request_retries=1, timeout=12, flood_sleep_threshold=0)
+            await client.connect()
+            try:
+                login = await client.qr_login()
+                while True:
+                    qr.update(url=login.url, expires=int(login.expires.timestamp()), status='waiting')
+                    task = asyncio.ensure_future(login.wait())
+                    while not task.done():
+                        await asyncio.sleep(1)
+                        if qr['cancel'] or time.time() > qr['until']:
+                            task.cancel()
+                            qr.update(status='cancelled' if qr['cancel'] else 'expired', url='')
+                            return
+                    try:
+                        task.result()
+                        break                                    # scanned and accepted
+                    except asyncio.TimeoutError:
+                        await login.recreate()                   # the token lives ~30 s: show a fresh one
+                    except SessionPasswordNeededError:
+                        hint = ''
+                        try:
+                            hint = str(getattr(await client(functions.account.GetPasswordRequest()), 'hint', '') or '')
+                        except Exception:
+                            pass
+                        with app.app_context():
+                            c = config()
+                            c['pending'] = dict(phone='', hash='qr', session=encrypt(client.session.save()),
+                                                created=int(time.time()), password_required=True, password_hint=hint[:64],
+                                                destination='QR', sent=int(time.time()), resend_after=0)
+                            save(c)
+                        qr.update(status='password', url='')
+                        return
+                profile = await complete(client)
+                qr_finish(client.session.save(), profile)
+                qr.update(status='done', url='')
+            finally:
+                await client.disconnect()
+        try:
+            asyncio.run(run())
+        except Exception as error:
+            qr.update(status='error', url='', error=login_failed('qr', error))
+
+    def qr_view():
+        return {'status': qr['status'], 'url': qr['url'], 'error': qr['error'],
+                'expires_in': max(0, qr['expires'] - int(time.time())) if qr['url'] else 0,
+                'left': max(0, int(qr['until'] - time.time()))}
+
+    @app.post('/api/admin/telegram-deposits/qr-start')
+    @auth(admin=True)
+    def qr_start():
+        api_id, api_hash = credentials()
+        cipher()
+        if config().get('session'):
+            abort(409, description='Relayer уже подключён. Сначала сбросьте его')
+        thread = qr.get('thread')
+        if thread and thread.is_alive():
+            qr['until'] = time.time() + 300                       # keep the running login, just extend it
+            return {'ok': True, **qr_view()}
+        qr.update(status='starting', url='', expires=0, error='', cancel=False, until=time.time() + 300)
+        qr['thread'] = threading.Thread(target=qr_worker, args=(api_id, api_hash), daemon=True, name='relayer-qr-login')
+        qr['thread'].start()
+        audit('Telegram deposit QR login started')
+        return {'ok': True, **qr_view()}
+
+    @app.get('/api/admin/telegram-deposits/qr-status')
+    @auth(admin=True)
+    def qr_status():
+        response = app.json.response(qr_view())
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.post('/api/admin/telegram-deposits/cancel-login')
+    @auth(admin=True)
+    def cancel_login():
+        qr['cancel'] = True
+        c = config()
+        c.pop('pending', None)
         save(c)
-        audit('Telegram deposit login code requested')
-        return {'ok': True, 'step': 'code'}
+        audit('Telegram deposit login cancelled')
+        return {'ok': True, **status()}
 
     def pending():
         c = config()
         p = c.get('pending') or {}
-        if not p or time.time() - int(p.get('created', 0)) > 600:
+        if not p.get('hash') or time.time() - int(p.get('created', 0)) > 600:
             abort(409, description='Срок действия входа истёк. Запросите код повторно')
         return c, p
 
@@ -573,16 +856,32 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
             try:
                 await client.sign_in(phone=p['phone'], code=code, phone_code_hash=p['hash'])
             except SessionPasswordNeededError:
-                return None, None
+                hint = ''
+                try:
+                    hint = str(getattr(await client(functions.account.GetPasswordRequest()), 'hint', '') or '')
+                except Exception:
+                    pass
+                return None, hint
             return await complete(client), client.session.save()
+        if not login_lock.acquire(blocking=False):
+            abort(429, description='Вход уже выполняется — дождитесь ответа')
         try:
-            profile, session = asyncio.run(with_client(api_id, api_hash, decrypt(p['session']), login))
-        except Exception:
-            abort(400, description='Не удалось подтвердить код Telegram')
+            profile, session = asyncio.run(with_client(api_id, api_hash, decrypt(p['session']), login,
+                                                       connect_retries=3, flood_sleep=0))
+        except Exception as error:
+            text = login_failed('verify-code', error)
+            if type(error).__name__ in ('PhoneCodeExpiredError', 'PhoneCodeHashEmptyError', 'AuthRestartError'):
+                c.pop('pending', None)
+                save(c)
+            abort(400, description=text)
+        finally:
+            login_lock.release()
         if profile is None:
             p['password_required'] = True
+            p['password_hint'] = session[:64]
+            p['created'] = int(time.time())          # the 2FA step gets its own 10 minutes
             save(c)
-            return {'ok': True, 'step': 'password'}
+            return {'ok': True, 'step': 'password', **status()}
         c.update(session=encrypt(session), account_id=profile['id'],
                  account_name=profile['name'], account_username=profile['username'],
                  baseline_done=False)
@@ -604,10 +903,15 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
         async def login(client):
             await client.sign_in(password=password)
             return await complete(client), client.session.save()
+        if not login_lock.acquire(blocking=False):
+            abort(429, description='Вход уже выполняется — дождитесь ответа')
         try:
-            profile, session = asyncio.run(with_client(api_id, api_hash, decrypt(p['session']), login))
-        except Exception:
-            abort(400, description='Неверный пароль двухэтапной проверки')
+            profile, session = asyncio.run(with_client(api_id, api_hash, decrypt(p['session']), login,
+                                                       connect_retries=3, flood_sleep=0))
+        except Exception as error:
+            abort(400, description=login_failed('verify-password', error))
+        finally:
+            login_lock.release()
         c.update(session=encrypt(session), account_id=profile['id'],
                  account_name=profile['name'], account_username=profile['username'],
                  baseline_done=False)
@@ -650,6 +954,7 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
     @app.post('/api/admin/telegram-deposits/disconnect')
     @auth(admin=True)
     def disconnect_telegram_deposits():
+        qr['cancel'] = True
         c = config()
         c.pop('session', None)
         c.pop('pending', None)
@@ -670,12 +975,12 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
 
         async def check(client):
             if not await client.is_user_authorized():
-                raise ValueError('not authorized')
+                raise ValueError('Telegram не признаёт эту сессию: она завершена или создана с другими API ID / API Hash')
             return await complete(client)
         try:
-            profile = asyncio.run(with_client(api_id, api_hash, session, check))
-        except Exception:
-            abort(400, description='Сессия недействительна или создана с другими API ID / API Hash')
+            profile = asyncio.run(with_client(api_id, api_hash, session, check, connect_retries=3, flood_sleep=0))
+        except Exception as error:
+            abort(400, description=login_failed('import-session', error))
         c = config()
         c.update(session=encrypt(session), account_id=profile['id'], account_name=profile['name'],
                  account_username=profile['username'], baseline_done=False)
@@ -805,6 +1110,112 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
         return api_id, api_hash, decrypt(c['session']), int(c['account_id'])
     app.extensions['crafter_relayer_credentials'] = relayer_credentials
 
+    # ---------------- readiness: can the relayer send gifts out? ----------------
+    # Telegram lets a session transfer gifts only when it is old enough. The relayer is «ready» when its session is valid and was
+    # created at least READY_AFTER ago (the date comes from Telegram itself, so it is right for imported sessions too).
+    # Readiness is information only: nothing is blocked by it, withdrawals are queued as before.
+    READY_AFTER = 7 * 86400
+    REASONS = {
+        'not_connected': 'Релейер не подключён: подарки не могут быть выведены в Telegram',
+        'session_invalid': 'Сессия релейера недействительна: нужен повторный вход',
+        'session_age_unknown': 'Возраст сессии ещё проверяется',
+        'session_too_new': 'Сессия релейера моложе 7 дней: Telegram пока не даёт ей передавать подарки',
+    }
+
+    def session_fingerprint(c):
+        import hashlib
+        return hashlib.sha256(str(c.get('session') or '').encode()).hexdigest()[:16]
+
+    def relayer_readiness(c=None):
+        c = config() if c is None else c
+        meta = c.get('session_meta') or {}
+        now = int(time.time())
+        fresh = meta.get('fp') == session_fingerprint(c)
+        created = int(meta.get('created') or 0) if fresh else 0
+        if not c.get('session'):
+            reason = 'not_connected'
+        elif fresh and meta.get('valid') is False:
+            reason = 'session_invalid'
+        elif c.get('ready_override') and c.get('ready_override') == session_fingerprint(c):
+            reason = None                       # the administrator declared this session ready (only for this very session)
+        elif not created:
+            reason = 'session_age_unknown'
+        elif now - created < READY_AFTER:
+            reason = 'session_too_new'
+        else:
+            reason = None
+        ready_at = created + READY_AFTER if created else None
+        return {
+            'state': 'ready' if reason is None else 'not_ready',
+            'ready': reason is None,
+            'reason': reason,
+            'message': 'Релейер готов: подарки выводятся в Telegram' if reason is None else REASONS[reason],
+            'withdrawals_to_telegram': reason is None,
+            'session_created': created or None,
+            'session_age_days': round((now - created) / 86400, 1) if created else None,
+            'ready_at': ready_at if reason == 'session_too_new' else None,
+            'ready_in_seconds': max(0, ready_at - now) if reason == 'session_too_new' else 0,
+            'checked': int(meta.get('checked') or 0) if fresh else None,
+            'username': str(c.get('account_username') or '') or None,
+        }
+    app.extensions['crafter_relayer_readiness'] = relayer_readiness
+
+    def refresh_session_meta():
+        """Ask Telegram when the current session was created (account.getAuthorizations, the «current» entry)."""
+        c = config()
+        if not c.get('session') or not available():
+            return
+        meta = c.get('session_meta') or {}
+        fp = session_fingerprint(c)
+        if meta.get('fp') == fp and time.time() - int(meta.get('checked') or 0) < 900:
+            return
+        api_id, api_hash = credentials()
+
+        async def ask(client):
+            if not await client.is_user_authorized():
+                return False, 0
+            result = await client(functions.account.GetAuthorizationsRequest())
+            current = next((a for a in result.authorizations if getattr(a, 'current', False)), None)
+            stamp = getattr(current, 'date_created', None)
+            return True, int(stamp.timestamp()) if hasattr(stamp, 'timestamp') else 0
+        try:
+            valid, created = asyncio.run(with_client(api_id, api_hash, decrypt(c['session']), ask))
+        except Exception as error:
+            name = type(error).__name__
+            if name in ('AuthKeyUnregisteredError', 'SessionRevokedError', 'AuthKeyDuplicatedError', 'UserDeactivatedError',
+                        'UserDeactivatedBanError', 'SessionExpiredError'):
+                valid, created = False, 0
+            else:
+                app.logger.warning('Relayer session age check failed: %s', name)
+                return                                                  # a network failure says nothing about the session
+        c = config()
+        if session_fingerprint(c) != fp:
+            return                                                      # the session was replaced meanwhile
+        if not created and meta.get('fp') == fp:
+            created = int(meta.get('created') or 0)                     # keep the known date if Telegram did not give one
+        c['session_meta'] = {'fp': fp, 'valid': valid, 'created': created, 'checked': int(time.time())}
+        save(c)
+
+    def announce_readiness():
+        """Tell the subscribers (BoostUp webhook) once per change ready <-> not ready."""
+        c = config()
+        view = relayer_readiness(c)
+        if view['reason'] == 'session_age_unknown':
+            return                                                      # a transient state right after login: wait for the check
+        if c.get('readiness_announced') == view['state']:
+            return
+        c['readiness_announced'] = view['state']
+        save(c)
+        system_audit('Relayer readiness: ' + view['state'] + (' (' + view['reason'] + ')' if view['reason'] else ''))
+        def deliver():                                                  # webhooks may be slow: never hold up the deposit monitor
+            for hook in list(app.extensions.get('crafter_relayer_status_hooks', [])):
+                try:
+                    with app.app_context():
+                        hook(view)
+                except Exception as error:
+                    app.logger.warning('Relayer status hook failed: %s', type(error).__name__)
+        threading.Thread(target=deliver, daemon=True, name='relayer-status-notify').start()
+
     def background():
         # Gunicorn may spawn multiple workers; the DB lease allows one active poll.
         while True:
@@ -814,6 +1225,12 @@ def install_telegram_deposits(app, db, auth, audit, record, bot_settings):
                         run_scan()
             except Exception:
                 app.logger.warning('Telegram background deposit check failed')
+            try:
+                with app.app_context():
+                    refresh_session_meta()
+                    announce_readiness()
+            except Exception as error:
+                app.logger.warning('Relayer readiness check failed: %s', type(error).__name__)
             time.sleep(max(5, int(os.getenv('TELEGRAM_DEPOSIT_POLL_SECONDS', '10'))))
 
     if not app.config.get('TESTING') and os.getenv('TELEGRAM_DEPOSIT_POLL', '1') == '1':

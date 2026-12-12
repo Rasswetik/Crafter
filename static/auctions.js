@@ -14,7 +14,7 @@ const gram = value => `${typeof gramIcon === 'function' ? gramIcon() : ''}<b>${m
 const two = n => String(n).padStart(2, '0');
 const heart = on => `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-9.2-9.4C1.8 8 3.4 4.8 6.6 4.5c2-.2 3.8.9 5.4 3 1.6-2.1 3.4-3.2 5.4-3 3.2.3 4.8 3.5 3.8 6.6-1.7 4.8-9.2 9.4-9.2 9.4Z" fill="${on ? '#ff5d73' : 'none'}" stroke="${on ? '#ff5d73' : 'currentColor'}" stroke-width="2" stroke-linejoin="round"/></svg>`;
 
-const feeText = () => String(Number(ui.feePercent || 4));
+const feeText = () => String(Number(ui.feePercent || 2));
 function remaining(auction) { return Math.max(0, auction.ends_at - nowSec()); }
 function shortTime(left) {
     const d = Math.floor(left / 86400), h = Math.floor(left % 86400 / 3600), m = Math.floor(left % 3600 / 60), s = left % 60;

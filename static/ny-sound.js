@@ -9,6 +9,7 @@ let prefs = read();
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(prefs)); } catch (_) {} };
 const root = document.documentElement;
 const on = () => !root.classList.contains('ny-off');
+const SOUND_OFF = true;   // TEMPORARY: every sound of the site is switched off. Set to false to bring the music and the taps back.
 
 let ctx = null, master = null, musicBus = null, clickBus = null, reverb = null, timer = 0, started = false, nextAt = 0, step = 0;
 let cfg = {mode: 'newyear', volume: 70, url: ''}, kind = '', fileGain = null, fileSrc = null, fileBuf = null, fileUrl = '', loading = 0;   // what the administrator chose: the carol, the Vice City track or silence
@@ -22,6 +23,7 @@ function impulse(seconds, decay) {                                 // a soft roo
     return buf;
 }
 function boot() {
+    if (SOUND_OFF) return false;
     if (ctx) return true;
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return false;
@@ -183,7 +185,7 @@ function tap() {
 }
 
 /* ---------- when to play ---------- */
-const possible = () => cfg.mode === 'vice' || (cfg.mode === 'newyear' && on());
+const possible = () => !SOUND_OFF && (cfg.mode === 'vice' || (cfg.mode === 'newyear' && on()));
 function sync() {
     if (prefs.music && possible() && !document.hidden && armed) startMusic(); else stopMusic();
     if (started && kind === 'carol' && musicBus) { musicBus.gain.cancelScheduledValues(ctx.currentTime); musicBus.gain.setValueAtTime(musicBus.gain.value, ctx.currentTime); musicBus.gain.linearRampToValueAtTime(carolGain(), ctx.currentTime + 0.3); }

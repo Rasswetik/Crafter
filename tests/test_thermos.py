@@ -14,6 +14,21 @@ from test_app import client, signed
 LOT = 'lot-thermos-1'
 
 
+def test_purchase_status_reads_existing_order_only_for_its_buyer(client):
+    with sqlite3.connect(client.application.config['DATABASE']) as conn:
+        conn.execute('INSERT INTO thermos_orders VALUES (?,?,?,?,?,?,?,?)', (
+            'order-1', 43, 'attempt-1', json.dumps([LOT]), 'review', '6.82', '{}', 100,
+        ))
+    assert client.get('/api/thermos/purchase/attempt-1', headers=signed(42)).status_code == 404
+    result = client.get('/api/thermos/purchase/attempt-1', headers=signed(43))
+    assert result.json == {'ok': False, 'status': 'review', 'order_id': 'order-1'}
+    with sqlite3.connect(client.application.config['DATABASE']) as conn:
+        conn.execute("UPDATE thermos_orders SET status='complete',response=? WHERE id='order-1'",
+                     (json.dumps({'gifts': [{'id': LOT}], 'balance': '1.00'}),))
+    receipt = client.get('/api/thermos/purchase/attempt-1', headers=signed(43)).json
+    assert receipt['ok'] and receipt['gifts'] == [{'id': LOT}]
+
+
 def test_broken_cheap_lots_are_recognised_by_the_real_floor_of_the_collection():
     from decimal import Decimal as D
     snow = [{'name': 'Snow Mittens', 'price': p} for p in ('3.1605', '4.578', '4.6305', '9.975', '9.975', '9.975', '10.05', '10.08')]

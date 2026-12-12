@@ -33,7 +33,37 @@ function filters(){let gifts=state.page==='gifts'?state.inventory:state.gifts;co
 function showFilterHelp(){sheet('Фильтры','<p class="sub">Выберите коллекцию, модель и фон в строке фильтров. Кнопка ↕ сортирует подарки по цене.</p>')}
 function marketParams(offset=0){let p=new URLSearchParams({offset:String(offset)});if(state.query)p.set('search',state.query);if(state.collection)p.set('collection_id',state.collection);if(state.model)p.set('filter_by_models',state.model);if(state.backdrop)p.set('filter_by_backdrops',state.backdrop);if(state.symbol)p.set('filter_by_symbols',state.symbol);p.set('sort_by',state.sort?'price asc':'listed_at desc');return p}
 let filterTimer,filterRequest=0;
-function changedFilter(){if(state.page!=='market'||state.source==='demo'){filterGrid();return}clearTimeout(filterTimer);state.marketFilterPending=true;const ticket=++filterRequest;filterTimer=setTimeout(async()=>{try{let data=await api('market?'+marketParams());if(ticket!==filterRequest||state.page!=='market')return;state.gifts=data.gifts;state.marketCursor=data.next_offset||20;state.marketHasMore=data.has_more??data.gifts.length>=20;state.marketWarning=data.warning||'';state.marketFloorGram=data.collection_floor_gram;state.marketFacets=data.facets||{};state.marketUnit=data.price_unit||'TON';if(data.sort_by)state.order=data.sort_by;state.marketFilterPending=false;renderMarket()}catch(e){if(ticket===filterRequest&&state.page==='market')toast(e.message)}},300)}
+function changedFilter() {
+    if (state.page !== 'market' || state.source === 'demo') {
+        filterGrid();
+        return;
+    }
+    clearTimeout(filterTimer);
+    state.marketFilterPending = true;
+    const ticket = ++filterRequest;
+    const current = () => ticket === filterRequest && state.page === 'market';
+    filterTimer = setTimeout(async () => {
+        try {
+            const data = await api('market?' + marketParams());
+            if (!current()) return;
+            state.gifts = data.gifts;
+            state.source = data.source || state.source;
+            state.marketCursor = data.next_offset || 20;
+            state.marketHasMore = data.has_more ?? data.gifts.length >= 20;
+            state.marketWarning = data.warning || '';
+            state.marketFloorGram = data.collection_floor_gram;
+            state.marketFacets = data.facets || {};
+            state.marketUnit = data.price_unit || 'TON';
+            if (data.sort_by) state.order = data.sort_by;
+            state.marketFilterPending = false;
+            renderMarket();
+        } catch (error) {
+            if (!current()) return;
+            state.marketFilterPending = false;
+            toast(error.message);
+        }
+    }, 300);
+}
 function emptyGiftActions() {
     return `<section class="gifts-empty-guide">
         <div class="gifts-empty-slides" onscroll="syncEmptyGiftSlide(this)">
@@ -85,7 +115,7 @@ function startEmptyGiftCarousel(container) {
     }
     setTimeout(advance, 5000);
 }
-function filterGrid() {
+function filterGrid(animateMarket = false) {
     const gifts = state.page === 'gifts' ? state.inventory.filter(gift => gift.status === state.inventoryStatus) : state.gifts;
     const collections = selectedCollections();
     const collectionNames = new Set(state.catalog.collections.filter(item =>
@@ -102,17 +132,30 @@ function filterGrid() {
     if (!grid) return;
     grid.className = 'grid' + (state.list ? ' list' : '');
     const showGiftGuide = state.page === 'gifts' && state.inventoryStatus === 'unlisted' && !gifts.length;
-    const empty = showGiftGuide ? emptyGiftActions() : `<div class="inventory-empty">${icon('gift')}<h2>${state.page === 'gifts' ? 'Нет подарков' : 'Ничего не найдено'}</h2>
-        <p>${state.page === 'gifts' ? 'Добавьте подарки или выберите другую вкладку' : 'Попробуйте изменить фильтры'}</p></div>`;
     if (state.page === 'market') {
-        if (filtered.length) updateMarketGrid(grid, filtered);
-        else grid.innerHTML = empty;
+        grid.classList.add('market-lot-grid');
+        const animate = animateMarket && document.documentElement.dataset.crafterAnimations !== 'off' &&
+            !matchMedia('(prefers-reduced-motion: reduce)').matches && typeof grid.animate === 'function';
+        const previous = animate ? captureMarketLots(grid) : null;
+        updateMarketGrid(grid, filtered);
         paintCollectionMarketFeatures(grid);
+        if (previous) animateMarketLots(grid, previous);
     }
     else if (filtered.length || !grid.firstElementChild?.classList.contains(showGiftGuide ? 'gifts-empty-guide' : 'inventory-empty')) {
+        const empty = showGiftGuide ? emptyGiftActions() : `<div class="inventory-empty">${icon('gift')}<h2>Нет подарков</h2>
+            <p>Добавьте подарки или выберите другую вкладку</p></div>`;
         grid.innerHTML = filtered.length ? filtered.map(gift => card(gift)).join('') : empty;
         if (!filtered.length && showGiftGuide) startEmptyGiftCarousel(grid);
     }
+}
+
+function marketEmptyCopy() {
+    const filtered = [state.query, state.model, state.backdrop, state.symbol, state.minPrice, state.maxPrice]
+        .some(value => String(value ?? '').trim());
+    if (filtered) return ['Ничего не найдено', 'Попробуйте изменить поиск или фильтры'];
+    if (state.collection) return ['В этой коллекции пока нет лотов', 'Новые лоты появятся здесь автоматически'];
+    if (state.marketSource === 'crafter') return ['В Craft Market пока нет лотов', 'Новые лоты появятся здесь автоматически'];
+    return ['Ничего не найдено', 'Попробуйте изменить поиск или фильтры'];
 }
 
 function updateMarketGrid(grid, gifts) {
@@ -121,7 +164,23 @@ function updateMarketGrid(grid, gifts) {
     for (const node of [...grid.children]) {
         const id = node.dataset.marketLot;
         if (wanted.has(id)) existing.set(id, node);
-        else node.remove();
+        else if (!node.classList.contains('market-lot-ghost') &&
+                 (gifts.length || !node.classList.contains('market-empty'))) node.remove();
+    }
+    if (!gifts.length) {
+        const [title, description] = marketEmptyCopy();
+        let empty = grid.querySelector('.market-empty');
+        if (!empty) {
+            grid.insertAdjacentHTML('afterbegin', `<section class="market-empty" role="status">
+                <img src="/static/assets/market-empty.svg?v=1" width="246" height="156" alt="">
+                <h2></h2><p></p></section>`);
+            empty = grid.firstElementChild;
+        }
+        const heading = empty.querySelector('h2');
+        const note = empty.querySelector('p');
+        if (heading.textContent !== title) heading.textContent = title;
+        if (note.textContent !== description) note.textContent = description;
+        return;
     }
     const template = document.createElement('template');
     for (const [index, gift] of gifts.entries()) {
@@ -138,7 +197,55 @@ function updateMarketGrid(grid, gifts) {
         const current = grid.children[index];
         if (current !== node) grid.insertBefore(node, current || null);
     }
-    while (grid.children.length > gifts.length) grid.lastElementChild.remove();
+}
+
+function captureMarketLots(grid) {
+    const nodes = new Map();
+    for (const node of grid.querySelectorAll(':scope > [data-market-lot]')) {
+        const bounds = node.getBoundingClientRect();
+        if (bounds.bottom > -80 && bounds.top < window.innerHeight + 80) {
+            nodes.set(node.dataset.marketLot, {node, bounds});
+        }
+    }
+    return {nodes, hadEmpty: Boolean(grid.querySelector('.market-empty'))};
+}
+
+function animateMarketLots(grid, {nodes, hadEmpty}) {
+    const entering = [{opacity: 0, transform: 'translateY(7px) scale(.98)'}, {opacity: 1, transform: 'none'}];
+    for (const node of grid.querySelectorAll(':scope > [data-market-lot]')) {
+        const id = node.dataset.marketLot;
+        const old = nodes.get(id);
+        const bounds = node.getBoundingClientRect();
+        if (old) {
+            nodes.delete(id);
+            const x = old.bounds.left - bounds.left;
+            const y = old.bounds.top - bounds.top;
+            if (Math.abs(x) > 1 || Math.abs(y) > 1) {
+                node.marketMotion?.cancel();
+                node.marketMotion = node.animate([{transform: `translate(${x}px,${y}px)`}, {transform: 'none'}],
+                    {duration: 240, easing: 'cubic-bezier(.2,.7,.2,1)'});
+            }
+        } else if (bounds.bottom > 0 && bounds.top < window.innerHeight) {
+            node.animate(entering, {duration: 200, easing: 'ease-out'});
+        }
+    }
+    const gridBounds = grid.getBoundingClientRect();
+    for (const {node, bounds} of nodes.values()) {
+        const ghost = node.cloneNode(true);
+        delete ghost.dataset.marketLot;
+        ghost.classList.add('market-lot-ghost');
+        ghost.setAttribute('aria-hidden', 'true');
+        ghost.inert = true;
+        const px = value => value + 'px';
+        Object.assign(ghost.style, {left: px(bounds.left - gridBounds.left), top: px(bounds.top - gridBounds.top),
+            width: px(bounds.width), height: px(bounds.height)});
+        grid.append(ghost);
+        const fade = ghost.animate([{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'translateY(-7px) scale(.95)'}],
+            {duration: 180, easing: 'ease-out', fill: 'forwards'});
+        fade.finished.then(() => ghost.remove(), () => ghost.remove());
+    }
+    const empty = grid.querySelector('.market-empty');
+    if (empty && !hadEmpty) empty.animate(entering, {duration: 260, easing: 'ease-out'});
 }
 
 function renderMarket(){document.querySelector('#main').innerHTML=`<div class="market-categories"><button class="selected" onclick="state.marketTab='all';renderMarket()"><span>${icon('gift')}</span>Все</button><button class="${state.marketTab==='collections'?'selected':''}" onclick="state.marketTab='collections';renderCollections()"><span>${icon('market')}</span>Коллекции</button><button onclick="go('craft')"><span>${icon('hammer')}</span>Крафт</button></div>${filters()}${state.marketWarning?`<div class="notice">${esc(state.marketWarning)}</div>`:''}<div id="gifts-grid" class="grid"></div><button class="load-more" onclick="loadMore()">Показать ещё</button>${demoNote()}`;filterGrid()}

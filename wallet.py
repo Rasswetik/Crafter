@@ -1,5 +1,5 @@
 """TON Connect funding: wallet signatures stay client-side; credit only verified chain messages."""
-import os,json,time,uuid,base64
+import os,json,time,uuid,base64,re
 from decimal import Decimal,InvalidOperation,ROUND_DOWN,ROUND_UP
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request,urlopen
@@ -8,12 +8,6 @@ from pathlib import Path
 from flask import request,g,abort,jsonify
 
 DEFAULTS=dict(enabled=False,network='testnet',receiver='',app_name='Crafter',public_url='',gram_per_ton='1',min_deposit='0.1',max_deposit='100',withdraw_enabled=False,withdraw_max='2500',withdraw_daily='20000',rpc_key='')
-HISTORY_GROUPS = {
-    'balance': ('deposit', 'withdraw_funds', 'balance_adjustment', 'stake_claim', 'event_award_paid'),
-    'gifts': ('buy', 'sell', 'listing_price', 'unlist', 'withdraw', 'transfer', 'craft', 'gift_granted', 'gift_received', 'sale', 'gift_withdraw_requested', 'gift_withdraw_failed'),
-    'offers': ('offer_received', 'offer_created', 'offer_cancelled', 'offer_withdrawn', 'offer_accepted'),
-}
-
 def address(raw):
     from tonsdk.utils import Address
     try:return Address(raw).to_string(False)
@@ -158,7 +152,7 @@ def install_wallet(app,db,auth,record,audit,bot_settings=None):
     @app.get(MANIFEST_PATH)
     def ton_manifest():
         c=config();root=origin(c)
-        response=jsonify(url=root,name=c['app_name'],iconUrl=root+'/static/assets/wallet-icon.png')
+        response=jsonify(url=root,name=c['app_name'],iconUrl=root+'/static/assets/wallet-icon.png?v=20261124b')
         response.headers['Access-Control-Allow-Origin']='*'
         response.headers['Access-Control-Allow-Methods']='GET, HEAD, OPTIONS'
         response.headers['Cache-Control']='no-cache, no-store, must-revalidate'
@@ -197,8 +191,7 @@ def install_wallet(app,db,auth,record,audit,bot_settings=None):
         conditions, params = [], [uid, uid, uid]
         kinds = request.args.get('types', '').split(',')
         if kinds != ['']:
-            allowed = {kind for group in HISTORY_GROUPS.values() for kind in group}
-            if len(kinds) > len(allowed) or not set(kinds) <= allowed:
+            if len(kinds) > 100 or any(not re.fullmatch(r'[a-z][a-z0-9_]{0,59}', kind) for kind in kinds):
                 abort(400, description='Неизвестный тип операции')
             conditions.append('kind IN (' + ','.join('?' for _ in kinds) + ')')
             params.extend(kinds)
@@ -215,17 +208,39 @@ def install_wallet(app,db,auth,record,audit,bot_settings=None):
         where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
         rows = db().execute('''
             SELECT * FROM (
-                SELECT id,kind,payload,created,NULL AS status,0 AS source,rowid AS sequence
+                SELECT id,kind,payload,created,NULL AS status,0 AS source,rowid AS sequence,NULL AS tx
                 FROM history WHERE user_id=? AND kind NOT IN ('deposit','withdraw_request')
                 UNION ALL
-                SELECT id,'deposit',payload,created,status,1,rowid FROM ton_deposits WHERE user_id=?
+                SELECT id,'deposit',payload,created,status,1,rowid,tx FROM ton_deposits WHERE user_id=?
                 UNION ALL
-                SELECT id,'withdraw_funds',payload,created,status,2,rowid FROM ton_withdrawals WHERE user_id=?
+                SELECT id,'withdraw_funds',payload,created,status,2,rowid,tx FROM ton_withdrawals WHERE user_id=?
             )
         ''' + where + ' ORDER BY created DESC,source DESC,sequence DESC LIMIT 31', params).fetchall()
-        items = [dict(id=r['id'],kind=r['kind'],created=r['created'],status=r['status'],data=json.loads(r['payload'])) for r in rows[:30]]
+        from telegram_bot import ton_transaction_link
+        items = []
+        for row in rows[:30]:
+            data = json.loads(row['payload'])
+            tx = row['tx']
+            if row['source'] and row['status'] != 'cancelled':
+                match_key, match_value = ('tx', tx) if row['source'] == 1 else ('memo', data.get('memo'))
+                if match_value and 'balance_after' not in data:
+                    event_kind = 'deposit' if row['source'] == 1 else 'withdraw_request'
+                    matches = db().execute('SELECT payload FROM history WHERE user_id=? AND kind=? AND payload LIKE ? ORDER BY created DESC',
+                                           (uid, event_kind, '%' + json.dumps(match_value) + '%'))
+                    for event in matches:
+                        snapshot = json.loads(event['payload'])
+                        if snapshot.get(match_key) == match_value and 'balance_after' in snapshot:
+                            data['balance_after'] = snapshot['balance_after']
+                            break
+            if row['status'] == 'confirmed' and tx:
+                data['transaction_url'] = ton_transaction_link(tx, data.get('network'))
+            items.append(dict(id=row['id'], kind=row['kind'], created=row['created'], status=row['status'], data=data))
         next_cursor = ':'.join(str(rows[29][field]) for field in ('created', 'source', 'sequence')) if len(rows) > 30 else None
-        return dict(items=items, next_cursor=next_cursor)
+        pending = []
+        if cursor is None and (kinds == [''] or 'buy' in kinds):
+            from purchase_history import pending_purchase_history
+            pending = pending_purchase_history(db(), uid)
+        return dict(items=items, next_cursor=next_cursor, pending_purchases=pending)
     @app.post('/api/wallet/connect')
     @auth()
     def connect():

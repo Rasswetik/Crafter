@@ -4,9 +4,9 @@ State machine per queued gift withdrawal (table auto_nft_jobs). Rules that keep 
   * OFF by default; an administrator enables it (and can disable it) in the admin panel.
   * Every step that moves an asset first persists a "*_sending" stage. A job found in a
     "sending" stage after a crash/timeout is NEVER repeated: it goes to "review".
-  * Only a definite Portals failure (errored/recovered, gift still in partner custody) refunds
-    the user; anything uncertain stays in the manual queue (status 'queued') for an operator.
-  * Paid transfers (Stars) and unresolved recipients go to "review", never auto-paid.
+  * Definite custody-preserving failures (Portals cancellation or insufficient Stars) refund
+    the user. An uncertain transfer stays in the manual queue.
+  * Paid transfers are automatic within the configured Stars limit.
 """
 import asyncio
 import json
@@ -17,10 +17,19 @@ import time
 from flask import abort, g, request
 
 import relayer_transfer as rt
+from gift_withdrawals import RELAYER_STARS_SHORTAGE
 
 POLL_SECONDS = 30
 PORTAL_WAIT_LIMIT = 6 * 3600
 RELAY_WAIT_LIMIT = 3600
+# A withdrawal that has not gone out within WITHDRAW_TIMEOUT is declined: the gift returns to the inventory, the fee is refunded and the
+# player is told to try again later. Only the stages where nothing is being sent and the gift is in our hands are timed out
+# (never while a send is in progress, never Portals withdrawals, never «review» where the result is unknown).
+# TIMEOUT_SINCE: the withdrawals requested before the rule was introduced keep the old behaviour.
+WITHDRAW_TIMEOUT = 5 * 60
+TIMEOUT_STAGES = ('transfer', 'relay_wait', 'thermos_assign')
+TIMEOUT_SINCE = 1796482056          # when the rule went live (2026-12-05)
+TIMEOUT_NOTE = 'Тайм-аут по выводу: подарок не удалось вывести за 5 минут. Попробуйте снова позже'
 
 
 def install_auto_nft(app, db, auth, audit):
@@ -161,22 +170,47 @@ def install_auto_nft(app, db, auth, audit):
                 return review(wid, 'Подарок не появился на релейере')
             return
 
-        if stage == 'transfer':
+        # An operator may retry a confirmed pre-send failure without applying the original queue timeout.
+        if stage in ('transfer', 'transfer_retry'):
+            receiver_id = payload['receiver_user_id']
+            receiver = db().execute('SELECT username FROM users WHERE id=?', (receiver_id,)).fetchone()
+            receiver_username = receiver['username'] if receiver else ''
             set_job(wid, stage='transfer_sending')
             try:
                 asyncio.run(rt.transfer(api_id, api_hash, session, job['slug'],
-                                        payload['receiver_user_id'], payload.get('receiver_username', ''), max_stars=max_stars()))
+                                        receiver_id, receiver_username, max_stars=max_stars(),
+                                        fallback_username=payload.get('receiver_username', '')))
             except rt.NotReady as error:
-                return set_job(wid, stage='transfer', retry_at=error.retry_at)      # nothing was sent
+                return set_job(wid, stage=stage, retry_at=error.retry_at,
+                               note='Telegram временно ограничил передачу; повтор запланирован')
+            except rt.PreparationUnavailable as error:
+                if age >= PORTAL_WAIT_LIMIT + RELAY_WAIT_LIMIT:
+                    return review(wid, 'Не удалось подготовить передачу: ' + str(error))
+                return set_job(wid, stage=stage, retry_at=now + 90,
+                               note='Временный сбой до отправки: ' + str(error))
+            except rt.InsufficientStars:
+                return finish(wid, 'failed', RELAYER_STARS_SHORTAGE)
             except rt.NeedsPayment:
                 return review(wid, 'Telegram требует оплату Stars за перевод — оплатите и переведите вручную')
             except rt.GiftNotFound:
                 return review(wid, 'Подарок не найден на релейере')
             except rt.TransferRejected as error:
                 return review(wid, 'Telegram отклонил перевод: ' + str(error))
-            except Exception:
+            except Exception as error:
+                app.logger.warning('NFT transfer %s needs review (%s)', wid, type(error).__name__)
                 return review(wid, 'Результат перевода неизвестен — проверьте вручную, повтор запрещён')
             return finish(wid, 'confirmed', 'auto-relayer ' + job['slug'])
+
+    def expire_slow(now):
+        rows = db().execute("SELECT j.withdrawal_id FROM auto_nft_jobs j JOIN gift_withdrawals w ON w.id=j.withdrawal_id "
+                            "WHERE w.status='queued' AND j.stage IN (" + ','.join('?' for _ in TIMEOUT_STAGES) + ") "
+                            "AND w.created<=? AND w.created>=? ORDER BY w.created LIMIT 20",
+                            (*TIMEOUT_STAGES, now - WITHDRAW_TIMEOUT, TIMEOUT_SINCE)).fetchall()
+        for row in rows:
+            try:
+                finish(row['withdrawal_id'], 'failed', TIMEOUT_NOTE)
+            except Exception as error:
+                app.logger.warning('auto NFT timeout failed: %s', type(error).__name__)
 
     def process():
         """Advance every active job by at most one step. Safe to call repeatedly."""
@@ -191,8 +225,9 @@ def install_auto_nft(app, db, auth, audit):
         done = 0
         try:
             new_jobs()
+            expire_slow(now)                    # under the same lease as the steps: a job is never timed out while it is being sent
             jobs = db().execute("SELECT * FROM auto_nft_jobs WHERE stage NOT IN ('done','failed','review') "
-                                "ORDER BY created LIMIT 20").fetchall()
+                                "AND (retry_at<=? OR stage LIKE '%sending') ORDER BY created LIMIT 20", (now,)).fetchall()
             for job in jobs:
                 try:
                     step(dict(job))

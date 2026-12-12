@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 
 import pytest
 
@@ -57,7 +58,7 @@ def test_enable_needs_connected_relayer_and_admin(client):
 def test_relayer_gift_goes_straight_to_user(client, monkeypatch):
     sent = []
 
-    async def fake_transfer(api_id, api_hash, session, slug, to_user_id, to_username='', max_stars=0):
+    async def fake_transfer(api_id, api_hash, session, slug, to_user_id, to_username='', **kwargs):
         sent.append((slug, to_user_id))
         return True
     monkeypatch.setattr(rt, 'transfer', fake_transfer)
@@ -87,7 +88,7 @@ def test_portals_gift_path_via_relayer(client, monkeypatch):
     async def found(*a, **k):
         return 'snoop-77'
 
-    async def fake_transfer(api_id, api_hash, session, slug, to_user_id, to_username='', max_stars=0):
+    async def fake_transfer(api_id, api_hash, session, slug, to_user_id, to_username='', **kwargs):
         sent.append(slug)
         return True
     monkeypatch.setattr(rt, 'find_on_relayer', found)
@@ -118,6 +119,126 @@ def test_unknown_transfer_result_is_never_repeated(client, monkeypatch):
     assert wd[0] == 'queued' and inv[0] == 'withdrawing'     # stays for the operator, nothing refunded
 
 
+def test_connection_failure_before_transfer_is_retried(client, monkeypatch):
+    calls = []
+
+    async def unreachable(*args, **kwargs):
+        calls.append(1)
+        raise ConnectionError('Telegram connection timed out')
+
+    monkeypatch.setattr(rt, 'with_client', unreachable)
+    wid = queue(client, make_gift('telegram-deposit', telegram_slug='snoop-77',
+                                  telegram_url='https://t.me/nft/snoop-77'))
+    enable(client, monkeypatch)
+    run(client)
+    run(client)
+    job, inv, wd = state(client, wid)
+    assert len(calls) == 1 and job[0] == 'transfer'
+    assert wd[0] == 'queued' and inv[0] == 'withdrawing'
+
+
+@pytest.mark.parametrize('stored_name_result', ['missing', 'different_account'])
+@pytest.mark.parametrize('queued_name_matches', [True, False])
+def test_recipient_lookup_falls_back_to_queued_name(stored_name_result, queued_name_matches):
+    candidates = []
+
+    class Relay:
+        async def get_input_entity(self, candidate):
+            candidates.append(candidate)
+            if candidate == 43:
+                raise ValueError('access hash missing')
+            if candidate == 'stored_name' and stored_name_result == 'missing':
+                raise rt.errors.UsernameNotOccupiedError(None)
+            account_id = 43 if candidate == 'queued_name' and queued_name_matches else 99
+            return rt.types.InputPeerUser(account_id, 123)
+
+    lookup = rt.resolve_recipient(Relay(), 43, 'stored_name', '@Queued_Name')
+    if queued_name_matches:
+        assert asyncio.run(lookup).user_id == 43
+    else:
+        with pytest.raises(rt.TransferRejected, match='recipient cannot be resolved'):
+            asyncio.run(lookup)
+    assert candidates == [43, 'stored_name', 'queued_name']
+
+
+def test_operator_can_retry_old_recipient_failure(client, monkeypatch):
+    sent = []
+
+    async def transfer(api_id, api_hash, session, slug, recipient_id, username, max_stars, fallback_username):
+        assert (recipient_id, username, fallback_username) == (43, 'stale_name', 'queued_name')
+        sent.append(slug)
+
+    wid = queue(client, make_gift('telegram-deposit', telegram_slug='snoop-77',
+                                  telegram_url='https://t.me/nft/snoop-77'))
+    enable(client, monkeypatch)
+    old = int(time.time()) - 600
+    with sqlite3.connect(client.application.config['DATABASE']) as db:
+        payload = json.loads(db.execute('SELECT payload FROM gift_withdrawals WHERE id=?', (wid,)).fetchone()[0])
+        payload['receiver_username'] = 'queued_name'
+        db.execute('UPDATE gift_withdrawals SET created=?, payload=? WHERE id=?', (old, json.dumps(payload), wid))
+        db.execute("UPDATE users SET username='stale_name' WHERE id=43")
+        db.execute("""INSERT INTO auto_nft_jobs(withdrawal_id,user_id,gift_id,source,stage,slug,created,updated)
+                      VALUES (?,43,?,'relayer','transfer_retry','snoop-77',?,?)""", (wid, GID, old, old))
+
+    monkeypatch.setattr(rt, 'transfer', transfer)
+    run(client)
+    run(client)
+    job, inventory, withdrawal = state(client, wid)
+    assert sent == ['snoop-77'] and job[0] == 'done' and withdrawal[0] == 'confirmed' and inventory is None
+
+
+@pytest.mark.parametrize('insufficient', [False, True])
+def test_paid_relayer_transfer(client, monkeypatch, insufficient):
+    from types import SimpleNamespace
+    import telegram_bot
+
+    requests, notifications = [], []
+    gift = make_gift('telegram-deposit', telegram_slug='snoop-77', name='Gift & Co',
+                     telegram_url='https://t.me/nft/snoop-77')
+    entry = SimpleNamespace(gift=SimpleNamespace(slug='snoop-77'), msg_id=7,
+                            can_transfer_at=None, transfer_stars=25)
+
+    class Relay:
+        async def get_input_entity(self, user_id):
+            return rt.types.InputPeerUser(user_id, 123)
+
+        async def __call__(self, request):
+            requests.append(type(request).__name__)
+            if isinstance(request, rt.functions.payments.GetSavedStarGiftsRequest):
+                return SimpleNamespace(gifts=[entry])
+            if isinstance(request, rt.functions.payments.GetPaymentFormRequest):
+                return SimpleNamespace(form_id=8)
+            assert isinstance(request, rt.functions.payments.SendStarsFormRequest)
+            if insufficient:
+                raise rt.errors.BadRequestError(request, 'BALANCE_TOO_LOW', 400)
+            return rt.types.payments.PaymentResult(updates=rt.types.UpdatesTooLong())
+
+    async def with_relay(api_id, api_hash, session, operation):
+        return await operation(Relay())
+
+    monkeypatch.setenv('PUBLIC_APP_URL', 'https://market.example')
+    monkeypatch.setattr(rt, 'with_client', with_relay)
+    monkeypatch.setattr(telegram_bot, 'premium_map', lambda _: {'❌': '10', '⭐': '20', '🎁': '30'})
+    monkeypatch.setattr(telegram_bot, 'bot_api', lambda token, method, payload: notifications.append(payload))
+    wid = queue(client, gift)
+    enable(client, monkeypatch)
+    run(client)
+    run(client)
+    job, inventory, withdrawal = state(client, wid)
+    assert requests == ['GetSavedStarGiftsRequest', 'GetPaymentFormRequest', 'SendStarsFormRequest']
+    assert len(notifications) == 1
+    if insufficient:
+        assert job[0] == withdrawal[0] == 'failed' and inventory[0] == 'unlisted'
+        assert client.get('/api/me', headers=signed(43)).json['balance'].startswith('5')
+        assert '<b>Gift &amp; Co #77</b>' in notifications[0]['text']
+        assert 'комиссия вернулась' in notifications[0]['text']
+        assert notifications[0]['text'].count('<tg-emoji ') == 3
+        button = notifications[0]['reply_markup']['inline_keyboard'][0][0]
+        assert button == {'text': 'Хранилище', 'web_app': {'url': f'https://market.example/gifts?gift={GID}'}}
+    else:
+        assert job[0] == 'done' and withdrawal[0] == 'confirmed' and inventory is None
+
+
 def test_portals_failure_restores_gift_and_refunds_fee(client, monkeypatch):
     def partner(method, path, body=None, query=None):
         if path == 'nfts/withdraw':
@@ -141,7 +262,7 @@ def test_import_session_connects_the_relayer_and_stores_it_encrypted(client, mon
     monkeypatch.setenv('TELEGRAM_API_HASH', 'a' * 32)
     seen = {}
 
-    async def fake_with_client(api_id, api_hash, session, operation):
+    async def fake_with_client(api_id, api_hash, session, operation, **options):
         seen['session'] = session
 
         class C:
@@ -173,7 +294,7 @@ def test_relayer_session_key_is_created_automatically_when_env_is_missing(client
     monkeypatch.setenv('TELEGRAM_API_ID', '12345')
     monkeypatch.setenv('TELEGRAM_API_HASH', 'b' * 32)
 
-    async def fake_with_client(api_id, api_hash, session, operation):
+    async def fake_with_client(api_id, api_hash, session, operation, **options):
         class C:
             async def is_user_authorized(self):
                 return True
@@ -305,7 +426,7 @@ def test_thermos_gift_mode_relayer_goes_thermos_then_relayer_then_player(client,
         order.append('found on relayer')
         return 'snoop-77'
 
-    async def fake_transfer(api_id, api_hash, session, slug, to_user_id, to_username='', max_stars=0):
+    async def fake_transfer(api_id, api_hash, session, slug, to_user_id, to_username='', max_stars=0, **kwargs):
         order.append('relayer->player')
         paid.append(max_stars)
         return True

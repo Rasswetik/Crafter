@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from flask import abort, g, request
 
 CENT = Decimal('0.01')
-FEE = Decimal('0.04')
+FEE = Decimal('0.02')
 MAX_BATCH = 30
 
 
@@ -192,7 +192,8 @@ def install_resale(app, db, auth, record, canonical_name, collection_keys, notif
             }[field]
             lots.sort(key=key, reverse=direction == 'desc')
         offset = max(0, args.get('offset', 0, type=int))
-        end = offset + 20
+        limit = min(120, max(1, args.get('limit', 20, type=int)))
+        end = offset + limit
         page = lots[offset:end]
         for gift in page:
             gift['crafter_floor_gram'] = str(floors[canonical_name(gift.get('name', ''))])

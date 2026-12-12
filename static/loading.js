@@ -7,6 +7,8 @@
       const fill=node.querySelector('.splash-progress-fill');
       if(fill)fill.style.width=n+'%';
     });
+    const percent=document.querySelector('#splash .winter-loader-percent');
+    if(percent)percent.textContent=n+'%';
   }
   splashPhase(8);
   const splash=document.querySelector('#splash'), started=Date.now();

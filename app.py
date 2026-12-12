@@ -474,16 +474,75 @@ def create_app(config=None):
             ref=int(raw[4:]);row=db().execute('SELECT 1 FROM users WHERE id=?',(ref,)).fetchone()
             if ref!=g.user['id'] and row:db().execute('UPDATE users SET referrer=? WHERE id=? AND referrer IS NULL AND created>=?',(ref,g.user['id'],int(time.time())-60));db().commit()
         return {'ok':True}
+    CATALOG_TTL, KNOWN_KEY = 180, 'catalog_known_collections_v1'
     def public_catalog():
         import thermos
         rows,updated=cached('thermos:collections',[])
-        if rows and time.time()-updated<300:return thermos.unique_collections(rows)
+        if rows and time.time()-updated<CATALOG_TTL:return thermos.unique_collections(rows)
         try:
             rows=thermos.collections()
             db().execute('INSERT INTO cache VALUES(?,?,?) ON CONFLICT (key) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',('thermos:collections',json.dumps(rows),int(time.time())));db().commit()
+            try:
+                detect_new_collections(thermos.unique_collections(rows))
+            except Exception:
+                app.logger.warning('New collection check failed')
         except Exception:
             if not rows:raise
         return thermos.unique_collections(rows)
+
+    # ---- a new collection on Thermos is taken into every part of Crafter at once (catalogue, market, upgrade, Partner API) ----
+    def detect_new_collections(catalog):
+        """Compares the fresh Thermos catalogue with the collections already known; the new ones are announced to the hooks
+        (warming of the caches, the Partner API, the BoostUp webhook). The very first run only remembers the current list."""
+        ids = [str(c['id']) for c in catalog if c.get('id')]
+        if not ids:
+            return []
+        row = db().execute('SELECT payload FROM settings WHERE key=?', (KNOWN_KEY,)).fetchone()
+        known = set(json.loads(row['payload'])) if row else None
+        if known is not None and set(ids) <= known:
+            return []
+        fresh = [] if known is None else [c for c in catalog if str(c['id']) not in known]
+        db().execute('INSERT INTO settings(key,payload) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload',
+                     (KNOWN_KEY, json.dumps(sorted(set(ids) | (known or set())))))
+        db().commit()
+        if fresh:
+            threading.Thread(target=announce_new_collections, args=(fresh,), daemon=True, name='new-collections').start()
+        return fresh
+
+    def announce_new_collections(fresh):
+        for c in fresh:
+            with app.app_context():
+                try:
+                    collection_attributes(str(c['id']))          # models / backdrops / symbols of the new collection, from Thermos
+                except Exception:
+                    pass
+                try:
+                    db().execute('INSERT INTO audit(actor,action,created) VALUES(?,?,?)',
+                                 (0, 'Новая коллекция Thermos: %s (%s)' % (c.get('name'), c['id']), int(time.time())))
+                    db().commit()
+                except Exception:
+                    pass
+            for hook in list(app.extensions.get('crafter_new_collection_hooks', [])):
+                try:
+                    with app.app_context():
+                        hook(c)
+                except Exception as error:
+                    app.logger.warning('New collection hook failed: %s', type(error).__name__)
+            app.logger.info('New Thermos collection: %s (%s)', c.get('name'), c['id'])
+    app.extensions['crafter_detect_new_collections'] = detect_new_collections
+
+    def catalog_watcher():
+        """Reads the Thermos catalogue on schedule, so a new collection appears within minutes even when nobody opens the market."""
+        time.sleep(30)
+        while True:
+            try:
+                with app.app_context():
+                    public_catalog()
+            except Exception:
+                app.logger.warning('Thermos catalogue refresh failed')
+            time.sleep(60)
+    if not app.config.get('TESTING'):
+        threading.Thread(target=catalog_watcher, daemon=True, name='thermos-catalog').start()
     # ---- real floors of the collections (Thermos): found by a background sweep, shared by every worker through the database ----
     FLOORS_KEY, FLOORS_EVERY = 'thermos:floors', 540
     with app.app_context(), db():
@@ -759,6 +818,8 @@ def create_app(config=None):
             merged[name] = {**merged.get(name, {}), **row, 'name': name}
         return {**data, 'backdrops': list(merged.values())}
 
+    market_refresh_locks = [threading.Lock() for _ in range(32)]
+
     @app.get('/api/market')
     @auth()
     def market():
@@ -783,9 +844,20 @@ def create_app(config=None):
             if multi_collection:
                 params['collection_id'] = ','.join(sorted(collection_ids))
             key='public:market:'+urlencode(sorted(params.items()))
+            live = request.args.get('live') == '1'
+            max_age = 12 if live else 60
             previous,updated=cached(key)
-            if previous and time.time()-updated<60:return local_market_rows(previous)
+            if previous and time.time()-updated<max_age:return local_market_rows(previous)
+            refresh_lock = market_refresh_locks[hash(key) % len(market_refresh_locks)] if live else None
+            if refresh_lock and not refresh_lock.acquire(blocking=False):
+                if previous:
+                    return local_market_rows({**previous, 'stale': True})
+                abort(503, description='Лоты уже обновляются. Повторите позже.')
             try:
+                if live:
+                    previous, updated = cached(key)
+                    if previous and time.time() - updated < max_age:
+                        return local_market_rows(previous)
                 rows,_=cached('thermos:collections',[])
                 # Prefer public Portals listings (no partner quota), then an independent
                 # TON-denominated market source if public listings fail.
@@ -804,8 +876,11 @@ def create_app(config=None):
                 db().execute('INSERT INTO cache VALUES(?,?,?) ON CONFLICT (key) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',(key,json.dumps(result),int(time.time())));db().commit()
                 return local_market_rows(result)
             except Exception:
-                if previous:return local_market_rows({**previous,'warning':'Показаны сохранённые предложения. Цены могут измениться.'})
+                if previous:return local_market_rows({**previous,'stale':True,'warning':'Показаны сохранённые предложения. Цены могут измениться.'})
                 abort(502,description='Каталог временно недоступен. Повторите загрузку.')
+            finally:
+                if refresh_lock:
+                    refresh_lock.release()
         if not app.config['PORTALS_API_KEY'] and app.config['DEMO_MODE']:return {'gifts':DEMO_GIFTS,'demo':True,'source':'demo'}
         allowed={'search','collection_id','filter_by_models','filter_by_backdrops','filter_by_symbols','sort_by','offset'}
         params={k:request.args[k][:150] for k in allowed if request.args.get(k)};params.update(limit=40,status='listed')
@@ -1244,7 +1319,12 @@ def create_app(config=None):
     @app.get('/api/history')
     @auth()
     def history():
-        return {'items':[dict(id=r['id'],kind=r['kind'],created=r['created'],data=json.loads(r['payload'])) for r in db().execute('SELECT * FROM history WHERE user_id=? ORDER BY created DESC,rowid DESC LIMIT 100',(g.user['id'],))]}
+        from purchase_history import pending_purchase_history
+        uid = g.user['id']
+        items = [dict(id=r['id'], kind=r['kind'], created=r['created'], data=json.loads(r['payload']))
+                 for r in db().execute('SELECT * FROM history WHERE user_id=? ORDER BY created DESC,rowid DESC LIMIT 100', (uid,))]
+        items.extend(pending_purchase_history(db(), uid))
+        return {'items': sorted(items, key=lambda item: item['created'], reverse=True)}
     with app.app_context(), db():
         db().executescript("""CREATE TABLE IF NOT EXISTS gift_transfers
                         (sender_id INTEGER, request_id TEXT, payload TEXT,
@@ -1262,7 +1342,69 @@ def create_app(config=None):
             'WHERE lower(u.username)=lower(?) AND u.id!=? ORDER BY u.id LIMIT 2',
             (username, g.user['id']),
         ).fetchall()
-        return {'recipient': dict(row[0]) if len(row) == 1 else None}
+        if len(row) != 1:
+            return {'recipient': None}
+        found = dict(row[0])
+        found['boostup'] = bool(boostup_account() and found['id'] == boostup_account())   # BoostUp: no anonymous gifts, no withdrawal to Telegram
+        fee = app.extensions.get('crafter_nft_fee')
+        return {'recipient': found, 'withdraw_fee': str(fee()) if fee else None}
+
+    def boostup_account():
+        get = app.extensions.get('crafter_boostup_account_id')
+        try:
+            return int(get()) if get else 0
+        except Exception:
+            return 0
+
+    def transfer_and_withdraw(ids, recipient_id, request_id, order, username):
+        """«Вывести сразу»: the gifts go straight from the sender to the recipient's Telegram (the relayer sends them). The sender pays the
+        withdrawal fee for every gift. Until the gift is delivered it stays with the sender as «withdrawing»; when it cannot be delivered,
+        the gift comes back to the sender's inventory, the fee is refunded and the sender is told why."""
+        import hashlib
+        sender_id = g.user['id']
+        queue = app.extensions['crafter_nft_queue_manual']
+        problem_of = app.extensions['crafter_nft_withdrawal_problem']
+        fee = app.extensions['crafter_nft_fee']()
+        existing = db().execute('SELECT payload FROM gift_transfers WHERE sender_id=? AND request_id=?', (sender_id, request_id)).fetchone()
+        if existing and json.loads(existing[0]) != order:
+            abort(409, description='Этот запрос уже использован')
+        recipient = db().execute('SELECT name,username FROM users WHERE id=? AND username IS NOT NULL AND username!=?',
+                                 (recipient_id, '')).fetchone()
+        if not recipient or recipient['username'].casefold() != str(username or '').casefold():
+            abort(409, description='Проверьте имя получателя и выберите его снова')
+        wids = ['tw' + hashlib.sha1((request_id + ':' + gift_id).encode()).hexdigest()[:30] for gift_id in ids]
+        if not existing:
+            inventory = {gift['id']: gift for gift in owned()}
+            for gift_id in ids:
+                gift = inventory.get(gift_id)
+                if not gift or gift['status'] != 'unlisted':
+                    abort(409, description='Один из подарков недоступен для отправки')
+                problem = problem_of(gift)
+                if problem:
+                    title = (gift.get('name') or 'Подарок') + (' #' + str(gift['number']) if gift.get('number') else '')
+                    abort(409, description=f'{title} нельзя вывести сразу: {problem}. Отправьте его обычной передачей.')
+            readiness = app.extensions.get('crafter_relayer_readiness')
+            try:
+                state = readiness() if readiness else None
+            except Exception:
+                state = None
+            if state and not state.get('ready'):
+                abort(409, description='Вывод в Telegram сейчас недоступен: ' + str(state.get('message') or 'релейер не готов') +
+                      '. Подарки не отправлены. Отправьте их обычной передачей или попробуйте позже.')
+            balance = db().execute('SELECT balance FROM demo_accounts WHERE user_id=?', (sender_id,)).fetchone()
+            need = fee * len(ids)
+            if Decimal(str(balance[0] if balance else '0')) < need:
+                abort(409, description='Для вывода сразу нужно ' + str(need).replace('.', ',') + ' GRAM на балансе (' +
+                      str(fee).replace('.', ',') + ' GRAM за каждый подарок)')
+        results = []
+        for gift_id, wid in zip(ids, wids):
+            results.append(queue(sender_id, gift_id, wid, receiver_id=recipient_id, receiver_username=recipient['username']))
+        if not existing:
+            with db():
+                db().execute('INSERT INTO gift_transfers VALUES (?,?,?) ON CONFLICT DO NOTHING', (sender_id, request_id, json.dumps(order)))
+        last = results[-1].get('balance') if results else None
+        return {'ok': True, 'gift_ids': ids, 'withdraw': True, 'fee': str(fee * len(ids)), 'balance': last,
+                'withdrawals': [r.get('id') for r in results], 'to': {'id': recipient_id, 'username': recipient['username']}}
 
     @app.post('/api/inventory/transfer')
     @auth()
@@ -1283,10 +1425,23 @@ def create_app(config=None):
                 not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', request_id) or
                 type(anonymous) is not bool):
             abort(400, description='Проверьте подарки и получателя')
+        withdraw = data.get('withdraw', False)
+        if type(withdraw) is not bool:
+            abort(400, description='Проверьте подарки и получателя')
         sender_id = g.user['id']
+        if boostup_account() and recipient_id == boostup_account():
+            if anonymous:
+                abort(409, description='Подарок BoostUp нельзя отправить анонимно: по имени отправителя BoostUp зачисляет подарок на ваш аккаунт')
+            if withdraw:
+                abort(409, description='Подарок BoostUp передаётся внутри Crafter: выключите «Вывести сразу»')
         order = dict(ids=sorted(ids), recipient_id=recipient_id, anonymous=anonymous)
         if message:
             order['message'] = message
+        if withdraw:
+            if app.config['DEMO_MODE']:
+                abort(409, description='Вывод демоподарков недоступен')
+            order['withdraw'] = True
+            return transfer_and_withdraw(ids, recipient_id, request_id, order, data.get('username', ''))
         with db():
             db().execute('BEGIN IMMEDIATE')
             existing = db().execute('SELECT payload FROM gift_transfers WHERE sender_id=? AND request_id=?',
@@ -1313,9 +1468,11 @@ def create_app(config=None):
                 abort(409, description='Один из подарков уже есть у получателя')
             db().executemany('UPDATE inventory SET user_id=? WHERE user_id=? AND nft_id=?',
                              [(recipient_id, sender_id, gift_id) for gift_id in ids])
-            record('transfer', {'gifts': gifts, 'recipient': dict(recipient), 'message': message})
+            record('transfer', {'gifts': gifts, 'recipient': {**dict(recipient), 'id': recipient_id}, 'message': message,
+                                'anonymous': anonymous, 'status': 'completed'})
             sender = None if anonymous else {'name': g.user.get('first_name', ''), 'username': g.user.get('username', '')}
-            record('gift_received', {'gifts': gifts, 'sender': sender, 'message': message}, uid=recipient_id)
+            record('gift_received', {'gifts': gifts, 'sender': sender, 'message': message, 'anonymous': anonymous, 'status': 'completed'},
+                   uid=recipient_id)
             db().execute('INSERT INTO gift_transfers VALUES (?,?,?)', (sender_id, request_id, json.dumps(order)))
         tell = app.extensions.get('crafter_transfer_hook')           # BoostUp: a gift that is given to its account inside Crafter is a deposit
         if tell:
@@ -1568,12 +1725,12 @@ def create_app(config=None):
         db().execute("INSERT INTO settings VALUES('selection',?) ON CONFLICT (key) DO UPDATE SET payload=excluded.payload",(json.dumps(selection),));db().commit();audit('Craft model selection updated');return {'ok':True}
     from telegram_bot import (https_url, install_telegram_bot, notify_gift_sale,
                               notify_gift_transfer, notify_offer_event, notify_gift_purchase)
-    bot_settings = install_telegram_bot(app, db, auth, audit)
+    bot_settings = install_telegram_bot(app, db, auth, audit, primary_admin_id)
     from telegram_bot import notify_withdrawal
 
-    def tell_withdrawal(uid, gift, ok, reason='', via=''):
+    def tell_withdrawal(uid, gift, ok, reason='', via='', other=''):
         try:
-            notify_withdrawal(bot_settings(), uid, gift, ok, reason, app.config['BOT_TOKEN'], via)
+            notify_withdrawal(bot_settings(), uid, gift, ok, reason, app.config['BOT_TOKEN'], via, other)
         except Exception:
             app.logger.warning('Withdrawal notification was not delivered')
     app.extensions['crafter_notify_withdrawal'] = tell_withdrawal
@@ -1748,6 +1905,8 @@ def create_app(config=None):
     install_star_gifts(app, db, auth, record, audit)
     from nft_grant import install_nft_grant
     install_nft_grant(app, db, auth, record, audit)
+    from admin_user_card import install_admin_user_card
+    install_admin_user_card(app, db, auth)
     from auto_nft import install_auto_nft
     install_auto_nft(app, db, auth, audit)
     from game_type import install_game_type

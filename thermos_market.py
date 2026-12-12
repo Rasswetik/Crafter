@@ -21,6 +21,7 @@ from urllib.request import Request, urlopen
 
 from flask import abort, g, request
 from werkzeug.exceptions import HTTPException
+from purchase_history import purchase_preview
 
 BASE = 'https://backend.thermos.gifts/api/v1'
 NANO = Decimal(10) ** 9
@@ -278,13 +279,15 @@ def install_thermos_market(app, db, auth, record, audit, ctx):
             return ('failed', 'Thermos отклонил покупку') if error.code == 409 else ('unknown', 'Результат покупки неизвестен')
         except Exception:
             return 'unknown', 'Результат покупки неизвестен'
-        task = response.get('task_id')
-        if not task:
-            return 'unknown', 'Thermos не вернул задачу'
-        try:
-            state = wait_task(task)
-        except HTTPException:
-            return 'unknown', 'Не удалось получить статус покупки'
+        state = response if isinstance(response, dict) else {}
+        if state.get('combined_state') not in ('SUCCESS', 'FAILURE'):
+            task = state.get('task_id')
+            if not task:
+                return 'unknown', 'Thermos не вернул задачу'
+            try:
+                state = wait_task(task)
+            except HTTPException:
+                return 'unknown', 'Не удалось получить статус покупки'
         if state is None:
             return 'unknown', 'Покупка ещё выполняется'
         if state.get('combined_state') == 'SUCCESS':
@@ -765,6 +768,16 @@ def install_thermos_market(app, db, auth, record, audit, ctx):
                     row_ages[gift['id']] = int(time.time()) - int(row['updated'])      # how old the page is that showed this lot
         return found
 
+    @app.get('/api/thermos/purchase/<rid>')
+    @auth()
+    def thermos_purchase_status(rid):
+        row = db().execute('SELECT id,status,response FROM thermos_orders WHERE user_id=? AND request_id=?',
+                           (g.user['id'], rid)).fetchone()
+        if not row:
+            abort(404)
+        receipt = json.loads(row['response']) if row['status'] == 'complete' else {}
+        return {**receipt, 'ok': row['status'] == 'complete', 'status': row['status'], 'order_id': row['id']}
+
     @app.post('/api/thermos/buy')
     @auth()
     def thermos_buy():
@@ -839,16 +852,17 @@ def install_thermos_market(app, db, auth, record, audit, ctx):
                 if other:
                     db().execute("DELETE FROM thermos_order_items WHERE gift_id=? AND status='failed'", (gid,))
             order_id = secrets.token_hex(16)
+            preview = purchase_preview(found)
             db().execute('UPDATE demo_accounts SET balance=? WHERE user_id=?', (str(balance - total), uid))
             db().execute('INSERT INTO thermos_orders VALUES (?,?,?,?,?,?,?,?)',
-                         (order_id, uid, rid, json.dumps(ids), 'processing', str(total), '{}', int(time.time())))
+                         (order_id, uid, rid, json.dumps(ids), 'processing', str(total), json.dumps({'preview': preview}), int(time.time())))
             for gid in ids:
                 db().execute('INSERT INTO thermos_order_items VALUES (?,?,?,?)', (gid, order_id, str(prices[gid]), 'processing'))
         outcome, note = acquire([found[i] for i in ids])
         if outcome == 'unknown':
             with db():
                 db().execute("UPDATE thermos_orders SET status='review',response=? WHERE id=?",
-                             (json.dumps({'note': note}), order_id))
+                             (json.dumps({'note': note, 'preview': preview}), order_id))
                 db().execute("UPDATE thermos_order_items SET status='review' WHERE order_id=?", (order_id,))
             abort(409, description='Покупка требует ручной сверки. Не нажимайте «Оплатить» повторно.')
         refused = None

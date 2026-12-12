@@ -8,6 +8,7 @@ from decimal import Decimal
 import pytest
 
 import boostup
+import telegram_bot
 from test_app import client, signed
 
 BASE = '/api/boostup/v1'
@@ -80,6 +81,45 @@ def confirm(client, offer_id):
 
 def api(client, world, path, method='get', **kwargs):
     return getattr(client, method)(BASE + path, headers={'Authorization': 'Bearer ' + world['token']}, **kwargs)
+
+
+@pytest.mark.parametrize('error', [telegram_bot.TelegramChatUnavailable, telegram_bot.TelegramUnsure])
+def test_choice_delivery_waits_for_bot_start_after_a_definite_rejection(client, world, bot, monkeypatch, error):
+    with sqlite3.connect(world['app'].config['DATABASE']) as db:
+        db.execute("INSERT INTO settings VALUES ('telegram_bot',?)",
+                   (json.dumps({'bot_id': 123, 'secret': 'secret', 'username': 'crafter_app'}),))
+
+    hints, tries = [], []
+    monkeypatch.setitem(world['app'].extensions, 'crafter_relayer_start_hint', lambda *args: hints.append(args))
+
+    def choice_send(token, message):
+        tries.append(message)
+        if len(tries) == 1:
+            raise error()
+        return {'message_id': 21}
+
+    monkeypatch.setattr(boostup, 'send_message', choice_send)
+    with world['app'].app_context():
+        assert world['app'].extensions['crafter_deposit_notify'](43, GIFT)
+    run_worker(world)
+    assert len(tries) == 1
+    expected_hint = [(43, GIFT, 'https://t.me/crafter_app?start=gift')]
+    assert hints == (expected_hint if error is telegram_bot.TelegramChatUnavailable else [])
+
+    event = {'update_id': 1, 'message': {'chat': {'id': 43, 'type': 'private'},
+                                        'from': {'id': 43, 'first_name': 'Anna'}, 'text': '/start gift'}}
+    for _ in range(2):
+        assert client.post('/api/telegram/webhook/123', json=event,
+                           headers={'X-Telegram-Bot-Api-Secret-Token': 'secret'}).status_code == 200
+        run_worker(world)
+    with sqlite3.connect(world['app'].config['DATABASE']) as db:
+        assert db.execute('SELECT version FROM telegram_private_starts WHERE user_id=43').fetchone() == (1,)
+        delivery = db.execute('SELECT state,message_id FROM boostup_choice_delivery').fetchall()
+    if error is telegram_bot.TelegramChatUnavailable:
+        assert len(tries) == 2 and tries[0] == tries[1]
+        assert delivery == [('sent', 21)]
+    else:
+        assert len(tries) == 1 and delivery == [('unknown', None)]
 
 
 def test_the_gift_goes_from_the_player_into_the_crafter_inventory_of_boostup(client, world, bot):

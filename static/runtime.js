@@ -47,7 +47,81 @@ async function filterMarketByGiftTrait(key) {
 
 const viewFilter=changedFilter;changedFilter=function(){saveView();viewFilter()};
 const continuousMarket=renderMarket;renderMarket=function(){const input=document.querySelector('.search-box input'),editing=document.activeElement===input,selection=input?.selectionStart;continuousMarket();document.querySelector('.load-more')?.remove();marketObserver?.disconnect();const sentinel=document.createElement('div');sentinel.id='market-sentinel';sentinel.className='market-sentinel';sentinel.textContent=state.marketLoading?'Загрузка…':'';document.querySelector('#main').appendChild(sentinel);if(editing){const next=document.querySelector('.search-box input');next?.focus();next?.setSelectionRange(selection,selection)}marketObserver=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting)&&state.marketHasMore!==false)loadMore()},{rootMargin:'180px'});if(state.marketHasMore!==false)marketObserver.observe(sentinel)};
-loadMore=async function(){if(state.page!=='market'||state.marketLoading||state.marketHasMore===false||state.source==='demo')return;const signature=marketParams(0).toString(),offset=state.marketCursor||20;state.marketLoading=true;const el=document.querySelector('#market-sentinel');if(el)el.textContent='Загрузка…';marketObserver?.disconnect();try{const data=await api('market?'+marketParams(offset));if(state.page!=='market'||signature!==marketParams(0).toString())return;const known=new Set(state.gifts.map(g=>g.id));const fresh=data.gifts.filter(g=>!known.has(g.id));const cursor=Number(data.next_offset);const advanced=Number.isFinite(cursor)&&cursor>offset;state.marketCursor=advanced?cursor:offset+data.gifts.length;state.marketHasMore=Boolean((data.has_more??data.gifts.length>=20)&&fresh.length&&state.marketCursor>offset);if(fresh.length){state.gifts.push(...fresh);filterGrid()}if(el){el.textContent=state.marketHasMore?'':'Все подарки загружены';el.onclick=null}if(state.marketHasMore&&state.page==='market'){const sentinel=document.querySelector('#market-sentinel');if(sentinel)marketObserver?.observe(sentinel)}}catch(e){if(el){el.textContent='Повторить загрузку';el.onclick=()=>loadMore()}}finally{state.marketLoading=false}};
+loadMore=async function(){if(state.page!=='market'||state.marketLoading||state.marketFilterPending||state.marketHasMore===false||state.source==='demo')return;const signature=marketParams(0).toString(),ticket=filterRequest,offset=state.marketCursor||20;state.marketLoading=true;const el=document.querySelector('#market-sentinel');if(el)el.textContent='Загрузка…';marketObserver?.disconnect();try{const data=await api('market?'+marketParams(offset));if(state.page!=='market'||ticket!==filterRequest||signature!==marketParams(0).toString())return;const known=new Set(state.gifts.map(g=>g.id));const fresh=data.gifts.filter(g=>!known.has(g.id));const cursor=Number(data.next_offset);const advanced=Number.isFinite(cursor)&&cursor>offset;state.marketCursor=advanced?cursor:offset+data.gifts.length;state.marketHasMore=Boolean((data.has_more??data.gifts.length>=20)&&fresh.length&&state.marketCursor>offset);if(fresh.length){state.gifts.push(...fresh);filterGrid()}if(el){el.textContent=state.marketHasMore?'':'Все подарки загружены';el.onclick=null}if(state.marketHasMore&&state.page==='market'){const sentinel=document.querySelector('#market-sentinel');if(sentinel)marketObserver?.observe(sentinel)}}catch(e){if(el){el.textContent='Повторить загрузку';el.onclick=()=>loadMore()}}finally{state.marketLoading=false}};
+const MARKET_REFRESH_INTERVAL = 4000;
+const EXTERNAL_MARKET_REFRESH_INTERVAL = 15000;
+let marketRefreshInFlight = false;
+let nextMarketRefresh = 0;
+let lastRefreshSource;
+let marketPurchaseRevision = 0;
+
+async function refreshVisibleMarket(resumed = false) {
+    const grid = document.querySelector('#gifts-grid.market-lot-grid');
+    const active = () => state.page === 'market' && !document.hidden && grid?.isConnected &&
+        state.source !== 'demo' && state.source !== 'snapshot' && !state.marketLoading &&
+        !state.marketFilterPending && !state.buying && !state.cartBuying && !bulkSelection?.expanded;
+    if (marketRefreshInFlight || !active() ||
+        (!resumed && lastRefreshSource === state.marketSource && Date.now() < nextMarketRefresh)) return;
+    const internal = state.marketSource === 'crafter';
+    const signature = marketParams().toString();
+    const ticket = filterRequest;
+    const purchaseRevision = marketPurchaseRevision;
+    const cursor = state.marketCursor || 20;
+    const current = () => active() && ticket === filterRequest && purchaseRevision === marketPurchaseRevision &&
+        cursor === (state.marketCursor || 20) && signature === marketParams().toString() && grid.id === 'gifts-grid';
+    nextMarketRefresh = Date.now() + (internal ? MARKET_REFRESH_INTERVAL : EXTERNAL_MARKET_REFRESH_INTERVAL);
+    lastRefreshSource = state.marketSource;
+    marketRefreshInFlight = true;
+    try {
+        const gifts = new Map();
+        let first, data, offset = 0;
+        do {
+            const params = marketParams(offset);
+            if (internal) params.set('limit', String(Math.min(120, cursor - offset)));
+            else params.set('live', '1');
+            data = await api('market?' + params);
+            if (!current() || data.stale || data.source !== state.source) return;
+            first ??= data;
+            for (const gift of data.gifts) gifts.set(gift.id, gift);
+            const next = Number(data.next_offset);
+            if (!Number.isInteger(next) || next <= offset) return;
+            offset = next;
+        } while (data.has_more && offset < cursor);
+
+        const rows = [...gifts.values()];
+        const changed = rows.length !== state.gifts.length ||
+            rows.some((gift, index) => JSON.stringify(gift) !== JSON.stringify(state.gifts[index]));
+        state.gifts = rows;
+        state.marketFacets = first.facets || {};
+        state.marketFloorGram = first.collection_floor_gram;
+        state.marketCursor = offset;
+        state.marketHasMore = Boolean(data.has_more);
+        const floor = internal && document.querySelector('[data-collection-floor]');
+        if (floor) floor.textContent = Number(state.marketFloorGram) > 0 ? money(state.marketFloorGram) + ' GRAM' : '—';
+        const sentinel = document.querySelector('#market-sentinel');
+        if (sentinel) {
+            if (state.marketHasMore) {
+                sentinel.textContent = '';
+                sentinel.onclick = null;
+                marketObserver?.observe(sentinel);
+            } else {
+                marketObserver?.disconnect();
+                sentinel.textContent = rows.length >= 20 ? 'Все подарки загружены' : '';
+            }
+        }
+        if (changed) filterGrid(true);
+    } catch {
+        // Keep the last complete page when the connection drops or an upstream market is unavailable.
+    } finally {
+        marketRefreshInFlight = false;
+    }
+}
+
+setInterval(refreshVisibleMarket, MARKET_REFRESH_INTERVAL);
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshVisibleMarket(true);
+});
+
 function giftColor(value) {
     if (typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)) return value;
     if (typeof value === 'string' && /^[0-9]+$/.test(value)) value = Number(value);

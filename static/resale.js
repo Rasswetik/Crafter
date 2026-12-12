@@ -10,7 +10,16 @@ function resaleMarketTabs() {
     </div>`;
 }
 
+function shouldOpenThermos(data) {
+    return state.marketSource === 'crafter' && state.me?.market_backend === 'thermos' &&
+        data.source === 'crafter' && data.total === 0 && !data.has_more &&
+        !state.marketSourceSelected &&
+        !state.collectionPage && ![state.query, state.collection, state.model, state.backdrop,
+            state.symbol, state.minPrice, state.maxPrice].some(value => String(value ?? '').trim());
+}
+
 function selectResaleMarket(source) {
+    state.marketSourceSelected = true;
     if (state.marketSource === source) return;
     state.marketSource = source;
     state.order = source === 'crafter' ? 'price asc' : 'listed_at desc';
@@ -97,7 +106,7 @@ function renderResaleEditor() {
             ${edit ? '' : '<button type="button" class="resale-add" data-resale-add>Добавить больше подарков <b>+</b></button>'}
         </div>
         <div class="resale-editor-footer">
-            ${unlist ? '' : `<div class="resale-fee"><span>Комиссия маркета (4%)</span><b><span data-resale-fee>0</span> ${gramIcon()}</b></div>`}
+            ${unlist ? '' : `<div class="resale-fee"><span>Комиссия маркета (2%)</span><b><span data-resale-fee>0</span> ${gramIcon()}</b></div>`}
             ${unlist ? '' : (window.crafterSeasonRewardHTML?.('sale',1,'GRAM','По цене продажи · начисляется после сделки') || '')}
             <p class="resale-error" role="alert" hidden></p>
             <button type="button" class="primary resale-confirm" disabled>
@@ -121,7 +130,7 @@ function renderResaleEditor() {
     const update = () => {
         const amounts = gifts.map(gift => resalePriceCents(String(unlist ? (gift.listing_price ?? gift.price) : (draft.prices.get(gift.id) || ''))));
         const sum = amounts.reduce((total, price) => total + price, 0);
-        const fee = unlist ? 0 : amounts.reduce((total, price) => total + Math.floor((price * 4 + 50) / 100), 0);
+        const fee = unlist ? 0 : amounts.reduce((total, price) => total + Math.floor((price * 2 + 50) / 100), 0);
         if (!unlist) editor.querySelector('[data-resale-fee]').textContent = money(fee / 100);
         if (!unlist) window.crafterSeasonRewardUpdate?.(editor,sum / 100,'GRAM');
         const count = gifts.length + ' ' + giftCountWord(gifts.length);

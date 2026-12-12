@@ -115,9 +115,13 @@ async function crafterOpenSharedGift(ref) {
 }
 const crafterOriginalBoot=boot;
 boot=async function() {
+    const storageGift = location.pathname === '/gifts' && new URLSearchParams(location.search).get('gift');
     const incoming=crafterIncomingShare();
     await crafterOriginalBoot();
-    if (incoming && state.me && state.page!=='admin') {
+    if (storageGift && state.page === 'gifts') {
+        const gift = (state.inventory || []).find(item => String(item.id) === storageGift);
+        if (gift) showGiftDetail(gift, 'inventory');
+    } else if (incoming && state.me && state.page!=='admin') {
         await crafterOpenSharedGift(incoming);
     }
 };

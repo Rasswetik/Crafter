@@ -508,25 +508,7 @@ async function adminUserTab(uid,tab){
             '<button onclick="adminInspectLogs('+uid+')">История →</button>'+
             '</div></section></div>';
     }else if(tab==='inventory'){
-        root.innerHTML='<div class="admin-loading-panel">Загрузка инвентаря…</div>';
-        try {
-            const res=await api('admin/users/'+uid+'/inventory');
-            if(!root.isConnected||adminConsoleState.userTab!==tab)return;
-            root.innerHTML='<section class="admin-glass-panel"><div class="admin-panel-head">'+
-                '<h3>Инвентарь</h3><span>'+res.gifts.length+' загружено</span></div>'+
-                '<div class="admin-user-gift-grid">'+(res.gifts||[]).map(g=>{
-                    const art=imageURL(g.image||'');
-                    return '<div class="admin-user-gift">'+
-                        (art?'<img src="'+esc(art)+'" alt="" loading="lazy">':'<span>◇</span>')+
-                        '<b>'+esc(g.name||'Gift')+'</b><small>№'+esc(g.number||'—')+
-                        ' · '+esc(g.status||'')+'</small>'+
-                        (g.status==='staked'?'<button type="button" onclick="adminUnstakeGift('+uid+','+arg(g.id)+')">Разблокировать из стейкинга</button>':'')+
-                        '<button type="button" onclick="adminRemoveGift('+uid+','+arg(g.id)+')">'+
-                        'Удалить из учёта</button></div>';
-                }).join('')+'</div>'+(res.has_more?'<button class="admin-link-button" onclick="adminInspectGifts('+uid+')">'+
-                    'Открыть полный инвентарь →</button>':'')+
-                '<p class="admin-small-warning">Удаление меняет учёт Crafter; Telegram NFT не передаётся.</p></section>';
-        }catch(error){if(root.isConnected)root.textContent=error.message;}
+        root.onclick=null;await adminCardInventory(uid,root);
     }else if(tab==='money'){
         root.innerHTML='<section class="admin-glass-panel"><h3>Статистика пользователя</h3>'+
             '<p class="admin-loading-panel">Загрузка финансов…</p></section>';
@@ -541,37 +523,9 @@ async function adminUserTab(uid,tab){
                 '</button>').join('')+'</div>'+adminFinanceBody(report);
         }catch(error){if(root.isConnected)root.textContent=error.message;}
     }else if(tab==='operations'){
-        root.innerHTML='<div class="admin-user-overview">'+
-            '<section class="admin-glass-panel"><h3>Пополнения</h3>'+
-            rows(info.deposits,'deposit')+'</section>'+
-            '<section class="admin-glass-panel"><h3>Выводы TON</h3>'+
-            rows(info.withdrawals,'withdraw')+'</section>'+
-            '<section class="admin-glass-panel"><h3>Выводы NFT</h3>'+
-            rows(info.gift_withdrawals,'gift')+'</section>'+
-            '<section class="admin-glass-panel"><h3>История действий</h3>'+
-            rows(info.recent,'action')+
-            '<button type="button" class="admin-link-button" onclick="adminInspectLogs('+uid+')">'+
-            'Полный журнал →</button></section></div>';
+        root.onclick=null;await adminCardOperations(uid,root);
     }else if(tab==='settings'){
-        await state.catalogReady;
-        if(!root.isConnected||adminConsoleState.userTab!==tab)return;
-        root.innerHTML='<div class="admin-user-overview">'+
-            '<section class="admin-glass-panel"><h3>Корректировка баланса</h3>'+
-            '<p class="admin-small-warning">Изменение внутреннего баланса не переводит TON. '+
-            'Перед корректировкой сверяйте подтверждённые операции.</p>'+
-            '<div class="admin-user-form"><label>GRAM<input id="user-balance" type="number" min="0" '+
-            'step=".01" value="'+esc(u.balance)+'"></label>'+
-            '<button type="button" onclick="saveUserBalance('+uid+')">Сохранить баланс</button></div></section>'+
-            '<section class="admin-glass-panel"><h3>Новогодние шары</h3>'+'<p class="admin-small-warning">Баланс игрока: <strong id="admin-user-ny-balance">Загрузка…</strong>. Введите положительное число для выдачи или отрицательное для списания.</p>'+'<div class="admin-user-form"><label>Количество шаров<input id="admin-user-ny-delta" type="number" step="1" value="0" min="-1000000000" max="1000000000"></label>'+'<button type="button" id="admin-user-ny-save" onclick="adminAdjustUserNewYearBalls('+uid+')">Применить</button></div></section>'+
-            '<section class="admin-glass-panel" id="admin-grant-box"><h3>Выдача</h3><p class="admin-small-warning">Загрузка…</p></section>'+
-            '<section class="admin-glass-panel"><h3>Доступ пользователя</h3>'+
-            '<p>Состояние: <strong>'+(u.banned?'Заблокирован':'Активен')+'</strong></p>'+
-            '<button type="button" class="'+(u.banned?'admin-button-secondary':'admin-button-danger')+
-            '" onclick="adminChangeUserBan('+uid+','+(!u.banned)+')">'+
-            (u.banned?'Разблокировать пользователя':'Заблокировать пользователя')+
-            '</button></section></div>';
-        if(typeof adminLoadUserNewYearBalls==='function')adminLoadUserNewYearBalls(uid);
-        if(typeof adminRenderGrant==='function')adminRenderGrant(uid);
+        root.onclick=null;await adminCardManage(uid,root);
     }
 }
 function adminUserFinPeriod(uid,period){

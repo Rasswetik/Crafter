@@ -78,15 +78,6 @@
                 <summary>Каталог подарков <small>${catalog.filter(i => i.synced).length} из ${catalog.length} загружено</small></summary>
                 ${catalog.length ? '<div class="sg-catalog">' + catalog.map(i => '<div class="sg-item' + (i.synced ? '' : ' is-missing') + '"><img src="' + esc(i.image) + '" alt=""><b>' + esc(i.name) + '</b><small>' + i.stars + ' ★ · ' + esc(i.price) + ' GRAM</small><small>' + (i.telegram_gift_id ? 'ID ' + esc(i.telegram_gift_id) : 'не загружен') + '</small></div>').join('') + '</div>' : ''}
             </details>
-            <details class="rs-fold">
-                <summary>Выдать подарок игроку</summary>
-                <form class="sg-grant" id="star-grant-form">
-                    <label><span>Telegram ID игрока</span><input name="user_id" inputmode="numeric" placeholder="123456789" required></label>
-                    <label><span>Подарок</span><select name="key">${catalog.map(i => '<option value="' + esc(i.key) + '">' + esc(i.name + ' — ' + i.stars + '★') + '</option>').join('')}</select></label>
-                    <label><span>Количество</span><input name="count" type="number" min="1" max="50" value="1"></label>
-                    <button type="submit">Выдать</button>
-                </form>
-            </details>
             <h4 class="rs-subhead">Заявки на вывод <small>последние ${info.jobs.length}</small></h4>
             ${info.jobs.length ? '<div class="rs-jobs">' + info.jobs.map(jobRow).join('') + '</div>' : '<p class="rs-empty">Заявок на вывод пока нет.</p>'}
         </section>`;
@@ -100,12 +91,6 @@
         const html = panel(info);
         const anchor = content.querySelector('.relayer-overview');
         if (anchor) anchor.insertAdjacentHTML('beforebegin', html); else content.insertAdjacentHTML('afterbegin', html);
-        content.querySelector('#star-grant-form')?.addEventListener('submit', async event => {
-            event.preventDefault();
-            const f = Object.fromEntries(new FormData(event.target));
-            try { await api('admin/star-gifts/grant', {user_id: f.user_id, key: f.key, count: f.count}); toast('Подарок выдан'); event.target.reset(); }
-            catch (error) { toast(error.message); }
-        });
         watchBalance();
     }
 
@@ -175,46 +160,4 @@
         if (typeof adminSections === 'object' && adminSections.relayer) adminSections.relayer.render = window.renderTelegramDeposits;
     }
 
-/* Admin → player → "Выдача": ordinary gifts and packs go straight to the inventory, an NFT only by its link. */
-window.adminRenderGrant = async function (uid) {
-    const box = document.querySelector('#admin-grant-box');
-    if (!box) return;
-    const stars = await (window.crafterStarGifts ? window.crafterStarGifts.catalog() : Promise.resolve([]));
-    let packs = [];
-    try { packs = (await api('admin/new-year/packs')).packs || []; } catch (_) {}
-    if (!box.isConnected) return;
-    const done = async (fn, ok) => { try { await fn(); toast(ok); } catch (error) { toast(error.message); } };
-    box.innerHTML = `<h3>Выдача</h3>
-        <p class="admin-small-warning">Обычные подарки и паки выдаются сразу. NFT выдаётся только по ссылке и только если он лежит на релейере или в инвентаре Thermos; иначе выдача отклоняется.</p>
-        <div class="grant-block"><b>Обычный подарок Telegram</b>
-            <div class="grant-row"><select class="field" id="grant-star">${(stars || []).map(i => '<option value="' + esc(i.key) + '">' + esc(i.name + ' — ' + i.stars + '★ = ' + i.price + ' GRAM') + '</option>').join('')}</select>
-            <input class="field grant-count" id="grant-star-count" type="number" min="1" max="50" value="1" aria-label="Количество">
-            <button type="button" id="grant-star-go">Выдать</button></div></div>
-        <div class="grant-block"><b>Карточный пак</b>
-            <div class="grant-row"><select class="field" id="grant-pack">${packs.map(p => '<option value="' + esc(p.id) + '">' + esc(p.title) + '</option>').join('')}</select>
-            <input class="field grant-count" id="grant-pack-count" type="number" min="1" max="50" value="1" aria-label="Количество">
-            <button type="button" id="grant-pack-go">Выдать</button></div></div>
-        <div class="grant-block"><b>NFT по ссылке</b>
-            <div class="grant-row is-link"><input class="field" id="grant-link" placeholder="https://t.me/nft/PlushPepe-1234" autocomplete="off">
-            <button type="button" id="grant-link-go">Выдать</button></div></div>
-        <div class="grant-block is-danger"><b>Очистка инвентаря</b>
-            <p class="admin-small-warning">Удалит все подарки и паки игрока, снимет его лоты с продажи. Подарки в стейкинге, арене и выводе останутся.</p>
-            <div class="grant-row is-link"><span></span><button type="button" class="grant-danger" id="grant-clear-go">Очистить инвентарь</button></div></div>`;
-    box.querySelector('#grant-star-go').onclick = () => done(() => api('admin/star-gifts/grant', {user_id: uid, key: box.querySelector('#grant-star').value, count: box.querySelector('#grant-star-count').value}), 'Подарок выдан');
-    box.querySelector('#grant-pack-go').onclick = () => done(() => api('admin/users/' + uid + '/packs', {pack_id: box.querySelector('#grant-pack').value, count: box.querySelector('#grant-pack-count').value}), 'Пак выдан');
-    box.querySelector('#grant-clear-go').onclick = async () => {
-        if (!confirm('Удалить ВЕСЬ инвентарь игрока ' + uid + '? Это нельзя отменить.')) return;
-        if (prompt('Для подтверждения введите: ОЧИСТИТЬ') !== 'ОЧИСТИТЬ') return;
-        try {
-            const r = await api('admin/users/' + uid + '/inventory/clear', {confirm: 'CLEAR_INVENTORY'});
-            toast('Удалено: ' + r.removed + (r.kept ? ', осталось в работе: ' + r.kept : ''));
-            if (typeof renderAdminUserDetail === 'function') renderAdminUserDetail(uid);
-        } catch (error) { toast(error.message); }
-    };
-    box.querySelector('#grant-link-go').onclick = () => done(async () => {
-        const r = await api('admin/users/' + uid + '/nft-gift', {link: box.querySelector('#grant-link').value.trim()});
-        box.querySelector('#grant-link').value = '';
-        toast(r.source === 'relayer' ? 'NFT выдан (подарок на релейере)' : 'NFT выдан (подарок в Thermos)');
-    }, 'Готово');
-};
 })();

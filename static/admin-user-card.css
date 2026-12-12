@@ -1,0 +1,120 @@
+/* The player's card in the admin panel. Charts use one hue (#3987e5) on the dark surface. */
+.admin-user-stats{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:8px!important}
+.admin-user-stats .admin-metric-card{padding:10px 12px!important;min-height:0!important}
+.admin-user-stats .admin-metric-card strong{font-size:17px!important;overflow-wrap:anywhere}
+.admin-user-stats .admin-metric-card span{display:none}
+.admin-user-tabs{position:sticky;top:0;z-index:5}
+
+.uc-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px;align-items:start}
+.uc-card{display:flex;flex-direction:column;gap:12px;padding:16px!important;margin:0!important;min-width:0}
+.uc-card h3{margin:0;font-size:16px}
+.uc-wide{grid-column:1/-1}
+.uc-muted{margin:0;color:#9aa3ad;font-size:13px;line-height:1.45}
+.uc-big{font-size:30px;font-weight:800;color:#f4f6f9;line-height:1.1}
+.uc-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.uc-two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.uc-card .uc-input{width:100%;height:46px;margin:0;padding:0 14px;border-radius:14px;border:1px solid #ffffff24;background:#0f1013;color:#f4f5f7;font:inherit;font-size:15px;box-sizing:border-box}
+.uc-card .uc-input:focus{outline:2px solid #3987e5;outline-offset:1px}
+.uc-card button{font:inherit;cursor:pointer}
+.uc-card button:disabled{opacity:.45;cursor:default}
+.uc-card .uc-primary,.uc-card .uc-plain,.uc-card .uc-danger{min-height:46px;padding:0 20px;border-radius:14px;font-weight:700;border:1px solid transparent}
+.uc-card .uc-primary{background:#2b7be0!important;color:#fff!important}
+.uc-card .uc-primary.is-done{background:#1e8a4c!important;opacity:1}
+.uc-card .uc-plain{background:#ffffff0d!important;color:#e8ebef!important;border-color:#ffffff24!important}
+.uc-card .uc-danger{background:#c93f4b!important;color:#fff!important}
+.uc-card button.is-armed{background:#b7791f!important;color:#fff!important;border-color:#f0b35a!important}
+.uc-chips{display:flex;flex-wrap:wrap;gap:8px}
+.uc-chips button{min-height:34px;padding:0 14px;border-radius:999px;border:1px solid #ffffff22;background:#ffffff0a;color:#dfe3e8;font-size:13px}
+.uc-chips button.on{background:#2b7be0;border-color:#2b7be0;color:#fff}
+.uc-chips em{font-style:normal;opacity:.65}
+.uc-seg{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:4px;padding:4px;border-radius:14px;background:#0f1013;border:1px solid #ffffff1c}
+.uc-seg button{min-height:36px;border:0;border-radius:11px;background:transparent;color:#aab2bd;font:inherit;font-size:13px;font-weight:700;cursor:pointer}
+.uc-seg button.on{background:#2b7be0;color:#fff}
+.uc-period{margin-bottom:12px}
+.uc-result{font-size:14px;font-weight:700}
+.uc-result:empty{display:none}
+.uc-result.is-ok{padding:10px 14px;border-radius:12px;background:#0f2a1a;color:#5fe08a}
+.uc-result.is-bad{padding:10px 14px;border-radius:12px;background:#2a1214;color:#ff8a93}
+
+.uc-preview-empty{padding:22px 16px;border-radius:16px;border:1px dashed #ffffff2a;color:#9aa3ad;font-size:13px;text-align:center}
+.uc-preview{display:grid;grid-template-columns:150px minmax(0,1fr);gap:16px;align-items:center}
+.uc-art{width:150px;height:150px;border-radius:22px;overflow:hidden;background:#0f1013;border:1px solid #ffffff1c}
+.uc-art img{width:100%;height:100%;object-fit:cover;display:block}
+.uc-meta{display:grid;gap:8px;justify-items:start;min-width:0}
+.uc-meta>b{font-size:18px}
+.uc-meta small{color:#9aa3ad}
+.uc-meta .uc-primary{min-width:180px}
+.uc-tag{padding:5px 12px;border-radius:999px;font-size:13px;font-weight:700;background:#ffffff12;color:#cfd5dc}
+.uc-tag.is-ok{background:#0f2a1a;color:#5fe08a}
+.uc-tag.is-bad{background:#2a1214;color:#ff8a93}
+
+.uc-packs{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px;max-height:300px;overflow-y:auto;padding:2px}
+.uc-card .uc-pack{display:grid;justify-items:center;align-content:start;gap:6px;padding:10px 6px;border-radius:16px;border:2px solid transparent;background:#ffffff0a;color:#e8ebef;text-align:center}
+.uc-pack img,.uc-pack .uc-noimg{width:72px;height:72px;object-fit:contain}
+.uc-pack b{font-size:12px;line-height:1.3;overflow-wrap:anywhere}
+.uc-card .uc-pack.on{border-color:#3987e5;background:#3987e526}
+.uc-stepper{display:grid;grid-template-columns:44px 70px 44px;gap:6px}
+.uc-stepper button{height:44px;border-radius:12px;border:1px solid #ffffff24;background:#ffffff0d;color:#fff;font-size:20px}
+.uc-stepper input{height:44px;border-radius:12px;border:1px solid #ffffff24;background:#0f1013;color:#fff;text-align:center;font-size:16px;padding:0;margin:0}
+
+.uc-state{display:flex;gap:12px;align-items:center;padding:12px 14px;border-radius:14px;background:#ffffff0a}
+.uc-state i{width:12px;height:12px;border-radius:50%;flex:none;background:#2fbf6b}
+.uc-state.is-bad i{background:#e5505c}
+.uc-state div{display:grid;gap:2px}
+.uc-state small{color:#9aa3ad;font-size:12px}
+.uc-danger-zone{border-color:#7a3a3f66!important}
+
+.uc-tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.uc-chart{width:100%;height:auto;display:block;touch-action:pan-y}
+.uc-chart text{fill:#9aa3ad;font-size:11px}
+.uc-grid-line{stroke:#ffffff14;stroke-width:1}
+.uc-mark{fill:#3987e5}
+.uc-line{fill:none;stroke:#3987e5;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.uc-dot{fill:#3987e5;stroke:#1b1d21;stroke-width:2}
+.uc-hit{fill:transparent}
+.uc-hit:hover{fill:#ffffff0f}
+.uc-tip{font-size:12px;color:#cfd5dc;min-height:16px}
+.uc-chart-none{padding:40px 0;text-align:center}
+.uc-bars{display:grid;gap:8px}
+.uc-bar{display:grid;grid-template-columns:minmax(90px,1fr) 2fr auto;gap:10px;align-items:center;font-size:13px}
+.uc-bar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uc-bar i{display:block;height:10px;border-radius:4px;background:#ffffff0d}
+.uc-bar i b{display:block;height:100%;border-radius:0 4px 4px 0;background:#3987e5}
+.uc-bar em{font-style:normal;font-variant-numeric:tabular-nums;color:#cfd5dc;min-width:40px;text-align:right}
+
+.uc-feed{display:grid}
+.uc-op{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:12px;align-items:center;padding:9px 0;border-bottom:1px solid #ffffff10}
+.uc-op:last-child{border-bottom:0}
+.uc-op-art{width:40px;height:40px;border-radius:10px;overflow:hidden;background:#ffffff0a;display:grid;place-items:center;color:#6d7580}
+.uc-op-art img{width:100%;height:100%;object-fit:cover}
+.uc-op-main,.uc-op-side{display:grid;gap:2px;min-width:0}
+.uc-op-main b{font-size:14px}
+.uc-op small{font-size:12px;color:#9aa3ad;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uc-op-side{justify-items:end}
+.uc-op-side b{font-size:14px;font-variant-numeric:tabular-nums}
+.uc-op-side b.is-plus{color:#5fe08a}
+.uc-op-side b.is-minus{color:#ff8a93}
+
+.uc-controls .uc-input{flex:1 1 150px;width:auto}
+.uc-controls #uc-find{flex:3 1 220px}
+.uc-items{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
+.uc-item{display:flex;flex-direction:column;gap:4px;padding:8px;border-radius:16px;background:#ffffff08;border:1px solid #ffffff16;min-width:0}
+.uc-item-art{position:relative;aspect-ratio:1;border-radius:12px;overflow:hidden;background:#0f1013;display:grid;place-items:center;color:#6d7580}
+.uc-item-art img{width:100%;height:100%;object-fit:cover}
+.uc-item>b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uc-item>b small,.uc-item>small{color:#9aa3ad;font-size:11px;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.uc-item em{font-style:normal;font-size:13px;font-weight:700;min-height:18px}
+.uc-card .uc-item button{min-height:34px;font-size:12px;margin-top:auto}
+.uc-badge{position:absolute;left:6px;bottom:6px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;background:#000a;color:#e8ebef}
+.uc-badge.is-listed{color:#8cc0ff}.uc-badge.is-staked{color:#ffd36b}.uc-badge.is-withdrawing{color:#ff9f6b}
+
+@media(max-width:720px){
+    .uc-grid{grid-template-columns:minmax(0,1fr)}
+    .admin-user-stats .admin-metric-card:nth-child(n+5){display:none!important}
+    .admin-user-tabs{display:grid!important;grid-template-columns:repeat(5,auto)!important;gap:2px!important;overflow:visible!important;padding:4px!important}
+    .admin-user-tabs button{min-width:0!important;padding:8px 2px!important;font-size:11.5px!important}
+    .uc-tiles,.admin-user-stats{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+    .uc-preview{grid-template-columns:110px minmax(0,1fr)}
+    .uc-art{width:110px;height:110px}
+    .uc-meta .uc-primary{min-width:0;width:100%}
+}

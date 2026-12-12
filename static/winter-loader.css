@@ -1,0 +1,166 @@
+#splash.winter-loader {
+    --ice: #c5f6ef;
+    --gold: #f5cf8c;
+    background: radial-gradient(ellipse at 68% 42%, #174e54, #0b2836 36%, #081522 66%, #070f1c 90%);
+    color: #f6f7ed;
+}
+
+#splash.winter-loader::before, #splash.winter-loader::after { content: none; }
+
+.winter-loader-scene {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+        radial-gradient(circle at 75% 13%, #ffd7939c 0 1px, transparent 2px),
+        radial-gradient(circle at 15% 23%, #b4e2eb85 0 1px, transparent 2px),
+        radial-gradient(circle at 46% 12%, #defee79c 0 1px, transparent 2px),
+        radial-gradient(circle at 85% 72%, #f6dfb080 0 1px, transparent 2px),
+        radial-gradient(circle at 35% 77%, #f5e0bb70 0 1px, transparent 2px);
+    background-size: 313px 281px, 239px 229px, 373px 353px, 281px 313px, 211px 251px;
+    mask-image: radial-gradient(ellipse, #000, #0008 60%, transparent 92%);
+}
+
+.winter-loader-inner {
+    position: relative;
+    width: min(1050px, calc(100% - 72px));
+    display: grid;
+    grid-template-columns: minmax(0, .8fr) minmax(0, 1fr);
+    align-items: center;
+    justify-items: center;
+    gap: clamp(20px, 4vw, 65px);
+}
+
+.winter-loader-copy { width: 100%; max-width: 325px; justify-self: end; }
+.winter-loader-wordmark {
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: clamp(3.2rem, 8.2vw, 7.3rem);
+    line-height: .96;
+    letter-spacing: -.08em;
+    text-shadow: 0 10px 32px #071820a6;
+}
+
+.winter-loader-progress-copy {
+    display: flex;
+    justify-content: space-between;
+    gap: .9rem;
+    margin: clamp(28px, 6vh, 58px) 0 .7rem;
+    color: var(--ice);
+    font-size: .85rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.winter-loader-percent { color: var(--gold); }
+#splash.winter-loader .splash-progress {
+    width: 100%;
+    height: 3px;
+    background: #b6e4dc34;
+    border-radius: 6px;
+}
+#splash.winter-loader .splash-progress::after { content: none; }
+#splash.winter-loader .splash-progress-fill {
+    display: block;
+    height: 100%;
+    width: 0;
+    border-radius: inherit;
+    background: linear-gradient(90deg, #73cabe 0%, #def8d5 60%, #f5cf8c);
+    transition: width .24s ease-out;
+}
+
+.winter-loader-art {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: min(100%, 58dvh, 510px);
+    aspect-ratio: 1;
+    isolation: isolate;
+}
+
+.winter-loader-globe {
+    position: absolute;
+    inset: 8%;
+    border: 1px solid #bcfff681;
+    border-radius: 50%;
+    overflow: hidden;
+    background: radial-gradient(ellipse at 62% 24%, #458182 0, #1d5e66 40%, #133c4c 72%, #102331);
+    box-shadow: inset 12px 12px 36px #a0f7df38, inset -12px -18px 34px #06141c9c, 0 15px 65px #060f19a6, 0 0 55px #4ccfc137;
+}
+.winter-loader-globe::before {
+    content: '';
+    position: absolute;
+    inset: 5%;
+    border-radius: 50%;
+    border: 1px solid transparent;
+    border-top-color: #dbfff47a;
+    transform: rotate(-35deg);
+}
+
+.winter-loader-storm {
+    position: absolute;
+    inset: -52% 0 0;
+    background-image:
+        radial-gradient(circle, #f8fff8 0 1px, transparent 2px),
+        radial-gradient(circle, #b6f4f3a6 0 1px, transparent 2px),
+        radial-gradient(circle, #f3d9a6 0 1.5px, transparent 2.5px);
+    background-size: 41px 53px, 47px 73px, 93px 61px;
+    background-position: 8px 0, 15px 22px, 40px 31px;
+    animation: winter-loader-snow 8s linear infinite;
+}
+.winter-loader-globe::after {
+    content: '';
+    position: absolute;
+    inset: auto -12% -6%;
+    height: 34%;
+    border-radius: 50%;
+    background: radial-gradient(ellipse at 52% 8%, #dcf8ef, #8cbfcc 58%, #31566b 93%);
+    box-shadow: 0 -12px 37px #badbdb50;
+}
+
+.winter-loader-figure {
+    position: absolute;
+    z-index: 1;
+    width: 55%;
+    height: auto;
+    inset: 21% auto auto 22%;
+    filter: drop-shadow(0 13px 15px #101f2f97);
+    animation: winter-loader-float 4s ease-in-out infinite;
+}
+.winter-loader-orbit {
+    position: absolute;
+    inset: 28% 0 24%;
+    z-index: 2;
+    border: 1px solid #e8c782a6;
+    border-top-color: #f5cf8c37;
+    border-radius: 50%;
+    transform: rotate(-24deg);
+}
+.winter-loader-orbit::after {
+    content: '';
+    position: absolute;
+    width: 7px;
+    aspect-ratio: 1;
+    right: 6%;
+    top: 21%;
+    border-radius: 50%;
+    background: #fff3ca;
+    box-shadow: 0 0 13px 2px #f4cb82b0;
+}
+.winter-loader-charm { position: absolute; z-index: 3; width: 17%; height: auto; filter: drop-shadow(0 7px 10px #060a15af); }
+.winter-loader-charm.is-ring { right: 2%; top: 21%; transform: rotate(18deg); }
+.winter-loader-charm.is-gift { bottom: 20%; left: 3%; transform: rotate(-12deg); }
+
+@keyframes winter-loader-snow { to { background-position: 49px 106px, 62px 95px, 133px 92px; } }
+@keyframes winter-loader-float { 50% { transform: translateY(-3%); } }
+
+@media (max-width: 650px) and (orientation: portrait) {
+    #splash.winter-loader { background: radial-gradient(ellipse at 50% 40%, #174e54, #0c2e3c 37%, #071220 78%); }
+    .winter-loader-inner { grid-template-columns: 1fr; gap: clamp(8px, 4dvh, 30px); width: calc(100% - 44px); }
+    .winter-loader-art { grid-row: 1; width: min(100%, 49dvh, 390px); }
+    .winter-loader-copy { justify-self: center; max-width: 260px; }
+    .winter-loader-wordmark { text-align: center; font-size: clamp(3.2rem, 16vw, 5rem); }
+    .winter-loader-progress-copy { margin-top: clamp(21px, 5dvh, 36px); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .winter-loader-storm, .winter-loader-figure { animation: none; }
+    #splash.winter-loader .splash-progress-fill { transition: none; }
+}

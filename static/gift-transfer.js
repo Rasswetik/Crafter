@@ -141,7 +141,7 @@ function startGiftTransfer(id) {
             return;
         }
     }
-    transferDraft = {ids:new Set(id ? [id] : []), username:'', recipient:null, anonymous:false, request:null};
+    transferDraft = {ids:new Set(id ? [id] : []), username:'', recipient:null, anonymous:false, withdraw:false, fee:'0.55', request:null};
     if (id) renderTransferRecipient();
     else renderTransferPicker(true);
 }
@@ -420,7 +420,7 @@ function renderTransferRecipient() {
             </div>
             <label class="search-box transfer-user"><span aria-hidden="true">@</span><input id="transfer-username" value="${esc(draft.username)}" maxlength="33" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Имя пользователя Telegram" aria-label="Имя пользователя Telegram"></label>
             <div id="transfer-recipient"></div>
-            <label class="transfer-anonymous"><input class="transfer-checkbox" type="checkbox" ${draft.anonymous ? 'checked' : ''} onchange="transferDraft.anonymous=this.checked"> Отправить анонимно</label>
+            <div id="transfer-options"></div>
         </div>
         <div class="transfer-recipient-footer">
             <div class="transfer-actions"><button class="secondary" onclick="closeSheet()">Назад</button>
@@ -435,10 +435,42 @@ function renderTransferRecipient() {
         draft.username = input.value.trim().replace(/^@/, '');
         draft.recipient = null;
         paintTransferRecipient(null);
+        paintTransferOptions();
         if (/^[a-z0-9_]{3,32}$/i.test(draft.username)) timer = setTimeout(() => findTransferRecipient(input, draft), 300);
     });
     if (draft.recipient) paintTransferRecipient(draft.recipient);
     else if (draft.username) findTransferRecipient(input, draft);
+    paintTransferOptions();
+}
+
+function transferFeeText(count) {
+    const fee = Number(transferDraft?.fee || 0.55);
+    return money(fee * Math.max(1, count)).replace('.', ',') + ' GRAM';
+}
+
+// Options under the recipient: «Отправить анонимно» and «Вывести сразу в Telegram». A gift for BoostUp is never anonymous and stays in Crafter.
+function paintTransferOptions() {
+    const draft = transferDraft;
+    const node = document.querySelector('#transfer-options');
+    if (!draft || !node) return;
+    const boostup = Boolean(draft.recipient?.boostup);
+    if (boostup) {
+        draft.anonymous = false;
+        draft.withdraw = false;
+    }
+    const count = draft.ids.size;
+    node.innerHTML = boostup
+        ? '<p class="sub transfer-note">Подарок для BoostUp отправляется не анонимно: по вашему имени BoostUp зачислит его на ваш аккаунт.</p>'
+        : `<label class="transfer-anonymous"><input class="transfer-checkbox" type="checkbox" data-option="withdraw" ${draft.withdraw ? 'checked' : ''}> Вывести сразу в Telegram получателя</label>
+           ${draft.withdraw ? `<p class="sub transfer-note">Подарок сразу уйдёт в Telegram получателю, в Crafter он к нему не попадёт. Комиссия ${esc(transferFeeText(1))} за подарок, всего ${esc(transferFeeText(count))}. Если вывести не получится, подарок и комиссия вернутся к вам.</p>`
+               : `<label class="transfer-anonymous"><input class="transfer-checkbox" type="checkbox" data-option="anonymous" ${draft.anonymous ? 'checked' : ''}> Отправить анонимно</label>`}`;
+    node.querySelectorAll('[data-option]').forEach(box => box.onchange = () => {
+        draft[box.dataset.option] = box.checked;
+        if (box.dataset.option === 'withdraw' && box.checked) draft.anonymous = false;
+        paintTransferOptions();
+    });
+    const send = document.querySelector('#transfer-send');
+    if (send) send.textContent = (draft.withdraw ? 'Вывести ' : 'Отправить ') + count + ' ' + giftCountWord(count);
 }
 
 function removeTransferGift(id) {
@@ -453,6 +485,7 @@ async function findTransferRecipient(input, draft) {
     const query = draft.username;
     try {
         const data = await api('inventory/recipient?username=' + encodeURIComponent(query));
+        if (data.withdraw_fee) draft.fee = data.withdraw_fee;
         if (input.isConnected && draft === transferDraft && query === draft.username) paintTransferRecipient(data.recipient, true);
     } catch (error) {
         if (input.isConnected && query === draft.username) document.querySelector('#transfer-status').textContent = error.message;
@@ -473,6 +506,7 @@ function paintTransferRecipient(recipient, searched = false) {
     if (recipient) node.firstElementChild.onclick = () => {
         draft.recipient = recipient;
         paintTransferRecipient(recipient);
+        paintTransferOptions();
     };
     document.querySelector('#transfer-send').disabled = !chosen || !draft.ids.size || draft.sending;
 }
@@ -481,18 +515,26 @@ async function submitGiftTransfer() {
     const draft = transferDraft;
     if (!draft?.recipient || !draft.ids.size || draft.sending) return;
     const ids = [...draft.ids].sort();
-    const key = JSON.stringify([draft.recipient.id, draft.anonymous, ids]);
+    const withdraw = Boolean(draft.withdraw && !draft.recipient.boostup);
+    const anonymous = Boolean(draft.anonymous && !withdraw && !draft.recipient.boostup);
+    const key = JSON.stringify([draft.recipient.id, anonymous, withdraw, ids]);
     if (draft.request?.key !== key) draft.request = {key, id:globalThis.crypto?.randomUUID?.() || paymentRequestId('crafter-gift-transfer:' + Date.now() + ':' + ids.join('|'))};
     const panel = document.querySelector('#transfer-status');
     draft.sending = true;
     paintTransferRecipient(draft.recipient);
     try {
-        await api('inventory/transfer', {gift_ids:ids, recipient_id:draft.recipient.id, username:draft.recipient.username,
-            anonymous:draft.anonymous, request_id:draft.request.id});
-        state.inventory = state.inventory.filter(gift => !ids.includes(gift.id));
+        const body = {gift_ids:ids, recipient_id:draft.recipient.id, username:draft.recipient.username, anonymous, request_id:draft.request.id};
+        if (withdraw) body.withdraw = true;
+        const reply = await api('inventory/transfer', body);
+        if (withdraw) {
+            state.inventory = state.inventory.map(gift => ids.includes(gift.id) ? {...gift, status:'withdrawing'} : gift);
+            if (reply.balance != null && state.me) state.me.balance = reply.balance;
+        } else {
+            state.inventory = state.inventory.filter(gift => !ids.includes(gift.id));
+        }
         if (draft === transferDraft) closeSheet();
         if (state.page === 'gifts') await renderGifts();
-        toast('Подарки отправлены');
+        toast(withdraw ? 'Подарки выводятся в Telegram @' + draft.recipient.username + '. Если не получится, подарок и комиссия вернутся к вам.' : 'Подарки отправлены');
     } catch (error) {
         if (panel.isConnected) panel.textContent = error.message;
     } finally {
@@ -502,58 +544,67 @@ async function submitGiftTransfer() {
 }
 
 async function renderGiftHistory(body) {
-    let items;
-    try {
-        ({items} = await api('history'));
-    } catch (error) {
-        if (body.isConnected) body.textContent = error.message;
-        return;
-    }
-    if (!body.isConnected) return;
-    const labels = {buy:'Покупка', craft:'Крафт', sell:'Выставлено', listing_price:'Изменена цена', sale:'Продажа', unlist:'Снято с продажи',
-        withdraw:'Вывод подарка', gift_granted:'Подарок получен', deposit:'Пополнение',
-        withdraw_request:'Заявка на вывод', balance_adjustment:'Корректировка баланса'};
     body.innerHTML = `<label class="search-box">${icon('search')}<input placeholder="Поиск по истории" aria-label="Поиск по истории"></label>
         <div class="gift-history-filters"><select aria-label="Тип операции"><option value="">Все операции</option>
-        <option value="gift_received">Полученные</option><option value="transfer">Отправленные</option></select>
+        ${Object.entries(operationGroups).map(([key, group]) => `<option value="${key}">${group.label}</option>`).join('')}</select>
         <select aria-label="Порядок по дате"><option value="recent">Сначала новые</option><option value="older">Сначала старые</option></select></div>
-        <div class="activity-feed"></div>`;
+        <div class="activity-feed"></div><button type="button" class="secondary operation-more" hidden>Показать ещё</button>`;
     const feed = body.querySelector('.activity-feed');
+    const more = body.querySelector('.operation-more');
     const [search, type, order] = body.querySelectorAll('input, select');
+    let rows = [], pending = [], cursor, sequence = 0;
     const paint = () => {
-        const gifts = [];
-        let lastDay = '';
         const query = search.value.trim().toLowerCase();
-        const filtered = items.filter(entry => !type.value || type.value === entry.kind);
-        if (order.value === 'older') filtered.reverse();
-        feed.innerHTML = filtered.map(entry => {
-            const {data, kind} = entry;
-            const day = new Date(entry.created * 1000).toLocaleDateString('ru-RU', {day:'numeric',month:'long',year:'numeric'});
-            const heading = day === lastDay ? '' : '<h3>' + esc(day) + '</h3>';
-            const list = data.gifts || [data.gift || (data.name ? data : null)];
-            const who = kind === 'transfer' ? data.recipient : data.sender;
-            const direction = kind === 'transfer' ? 'To' : kind === 'gift_received' ? 'From' : '';
-            const name = typeof who === 'string' ? who : who?.username ? '@' + who.username : who?.name || 'Анонимно';
-            const rows = list.filter(gift => !query || [
-                gift?.name, gift?.number, name, labels[kind],
-            ].some(value => String(value || '').toLowerCase().includes(query))).map(gift => {
-                const index = gift ? gifts.push(gift) - 1 : null;
-                const row = `${gift ? transferArt(gift) : icon('gift')}<span><b>${esc(gift?.name || labels[kind] || 'Операция')}</b>
-                    <small>${kind === 'transfer' ? 'Подарок отправлен' : kind === 'gift_received' ? 'Подарок получен' : esc(labels[kind] || '')}</small></span>
-                    <span>${direction ? direction + ' <strong>' + esc(name) + '</strong>' : ''}</span>`;
-                return gift ? `<button class="market-activity-row gift-history-row" data-history-gift="${index}">${row}</button>` :
-                    `<div class="market-activity-row gift-history-row">${row}</div>`;
-            }).join('');
-            if (rows) lastDay = day;
-            const note = direction && data.message ? `<p class="gift-history-note">${esc(data.message)}</p>` : '';
-            return rows ? heading + rows + note : '';
-        }).join('') || '<p class="sub">История пуста</p>';
-        feed.querySelectorAll('[data-history-gift]').forEach(button => {
-            button.onclick = () => showGiftDetail(gifts[Number(button.dataset.historyGift)], 'history');
+        const filtered = [...rows, ...pending].filter(item => {
+            const view = operationView(item);
+            return !query || [view.label, view.stateLabel, operationPerson(item.data.sender), operationPerson(item.data.recipient),
+                ...view.gifts.flatMap(gift => [gift.name, gift.number, '#' + gift.number])]
+                .some(value => String(value ?? '').toLowerCase().includes(query));
         });
+        filtered.sort((a, b) => order.value === 'older' ? a.created - b.created : b.created - a.created);
+        operationFeed(feed, filtered, query ? 'Ничего не найдено на загруженных страницах' : 'История пуста');
+        more.hidden = !cursor;
+    };
+    const load = async (append = false, quiet = false) => {
+        if (append && !cursor) return;
+        const request = ++sequence;
+        const params = new URLSearchParams();
+        if (type.value) params.set('types', Object.keys(operationGroups[type.value].kinds).join(','));
+        if (append) params.set('before', cursor);
+        if (!quiet) {
+            more.disabled = true;
+            if (!append) feed.innerHTML = crafterLoading('gifts');
+        }
+        try {
+            const data = await api('wallet/history?' + params);
+            if (!body.isConnected || request !== sequence) return;
+            if (quiet && JSON.stringify(data.items) === JSON.stringify(rows) &&
+                JSON.stringify(data.pending_purchases || []) === JSON.stringify(pending)) return;
+            rows = append ? [...rows, ...data.items] : data.items;
+            if (!append) pending = data.pending_purchases || [];
+            cursor = data.next_cursor;
+            paint();
+        } catch (error) {
+            if (!body.isConnected || request !== sequence || quiet) return;
+            if (append) toast(error.message);
+            else {
+                feed.innerHTML = `<p class="error">${esc(error.message)}</p><button type="button" class="secondary">Повторить</button>`;
+                feed.querySelector('button').onclick = () => load();
+            }
+        } finally {
+            if (request === sequence) more.disabled = false;
+        }
     };
     search.addEventListener('input', paint);
-    type.addEventListener('change', paint);
+    type.addEventListener('change', () => load());
     order.addEventListener('change', paint);
-    paint();
+    more.onclick = () => load(true);
+    body.addEventListener('operation-updated', () => load());
+    await load();
+    const refresh = async () => {
+        if (!body.isConnected) return;
+        if (pending.length && rows.length <= 30 && !more.disabled && !document.hidden) await load(false, true);
+        if (body.isConnected) setTimeout(refresh, 12000);
+    };
+    setTimeout(refresh, 12000);
 }

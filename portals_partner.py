@@ -17,6 +17,8 @@ from urllib.request import Request, urlopen
 from flask import abort, g, request
 from werkzeug.exceptions import HTTPException
 
+from purchase_history import purchase_preview
+from gift_withdrawals import FEE_GRAM
 from resale import cap_funded_balance
 
 BASE = "https://portal-market.com/partners/"
@@ -397,9 +399,10 @@ def install_portals_partner(app, db, auth, record, audit):
                     else:
                         abort(409, description="Этот подарок уже находится в обработке")
             order_id = secrets.token_hex(16)
+            preview = purchase_preview(found)
             db().execute("UPDATE demo_accounts SET balance=? WHERE user_id=?",(str(balance-total),g.user["id"]))
             db().execute("INSERT INTO portals_partner_orders VALUES (?,?,?,?,?,?,?,?)",
-                         (order_id,g.user["id"],rid,json.dumps(ids),"processing",str(total),"{}",int(time.time())))
+                         (order_id,g.user["id"],rid,json.dumps(ids),"processing",str(total),json.dumps({"preview":preview}),int(time.time())))
             for gift_id in ids:
                 db().execute("INSERT INTO portals_partner_order_items VALUES(?,?,?,?)",
                              (gift_id,order_id,str(prices[gift_id]),"processing"))
@@ -410,7 +413,7 @@ def install_portals_partner(app, db, auth, record, audit):
             # Keep reserved GRAM; never re-send this paid POST automatically.
             with db():
                 db().execute("UPDATE portals_partner_orders SET status='review',response=? WHERE id=?",
-                             (json.dumps({"note":"Неопределённый результат Portals. Требуется ручная сверка."}),order_id))
+                             (json.dumps({"note":"Неопределённый результат Portals. Требуется ручная сверка.","preview":preview}),order_id))
                 db().execute("UPDATE portals_partner_order_items SET status='review' WHERE order_id=?", (order_id,))
             if isinstance(error, HTTPException):
                 abort(409,description="Покупка требует ручной сверки. Не нажимайте «Оплатить» повторно.")
@@ -422,7 +425,7 @@ def install_portals_partner(app, db, auth, record, audit):
         if not valid:
             with db():
                 db().execute("UPDATE portals_partner_orders SET status='review',response=? WHERE id=?",
-                             (json.dumps({"note":"Portals вернул неизвестный формат результата"}),order_id))
+                             (json.dumps({"note":"Portals вернул неизвестный формат результата","preview":preview}),order_id))
             abort(409, description="Нужна ручная проверка результатов Portals")
         success_ids = {x["id"] for x in results if x["status"] == "success"}
         expected_spent = sum((prices[x] for x in success_ids), Decimal("0"))
@@ -430,7 +433,7 @@ def install_portals_partner(app, db, auth, record, audit):
             Decimal(str(response.get("total_spent","-1"))) != expected_spent):
             with db():
                 db().execute("UPDATE portals_partner_orders SET status='review',response=? WHERE id=?",
-                             (json.dumps({"note":"Расхождение итогов Portals и результата по NFT"}),order_id))
+                             (json.dumps({"note":"Расхождение итогов Portals и результата по NFT","preview":preview}),order_id))
             abort(409, description="Расхождение суммы Portals — требуется ручная сверка")
         with db():
             db().execute("BEGIN IMMEDIATE")
@@ -482,7 +485,7 @@ def install_portals_partner(app, db, auth, record, audit):
             if previous["nft_id"]!=gift_id:
                 abort(409,description="Номер запроса уже использован")
             return {"ok":True,"status":previous["status"],
-                    "withdrawal_id":previous["portal_withdrawal_id"],"fee_gram":"0.4",
+                    "withdrawal_id":previous["portal_withdrawal_id"],"fee_gram":str(FEE_GRAM),
                     "mode":"portals"}
         if app.extensions['crafter_auto_nft_enabled']():
             # Automatic mode: Portals -> relayer -> user, driven by the auto NFT worker.
@@ -525,7 +528,7 @@ def install_portals_partner(app, db, auth, record, audit):
             if old:
                 if old["nft_id"]!=gift_id:abort(409,description="Номер запроса использован")
                 return {"ok":True,"status":old["status"],"withdrawal_id":old["portal_withdrawal_id"],
-                        "fee_gram":"0.4","mode":"portals"}
+                        "fee_gram":str(FEE_GRAM),"mode":"portals"}
             current=db().execute("SELECT status FROM inventory WHERE user_id=? AND nft_id=?",
                                  (uid,gift_id)).fetchone()
             if not current or current["status"]!="unlisted":
@@ -536,7 +539,7 @@ def install_portals_partner(app, db, auth, record, audit):
                          (secrets.token_hex(16),uid,gift_id,rid,"processing",None,int(time.time())))
             db().execute("UPDATE inventory SET status='withdrawing' WHERE user_id=? AND nft_id=?",
                          (uid,gift_id))
-            record("nft_withdraw_fee",{"gift_id":gift_id,"fee_gram":"0.4",
+            record("nft_withdraw_fee",{"gift_id":gift_id,"fee_gram":str(FEE_GRAM),
                                       "method":"portals-partner","balance":str(after)})
         try:
             response=partner("POST","nfts/withdraw",{"gift_ids":[gift_id],"recipient_id":g.user["id"],"unsafe_transfer":False})
@@ -551,7 +554,7 @@ def install_portals_partner(app, db, auth, record, audit):
         with db():
             db().execute("UPDATE portals_partner_withdrawals SET status='pending',portal_withdrawal_id=? WHERE user_id=? AND request_id=?",
                          (withdraw_ids[0],g.user["id"],rid))
-        return {"ok":True,"status":"pending","withdrawal_id":withdraw_ids[0],"mode":"portals","fee_gram":"0.4","balance":str(after)}
+        return {"ok":True,"status":"pending","withdrawal_id":withdraw_ids[0],"mode":"portals","fee_gram":str(FEE_GRAM),"balance":str(after)}
 
     @app.post("/api/portals/withdraw/check")
     @auth()
@@ -584,7 +587,7 @@ def install_portals_partner(app, db, auth, record, audit):
                              (g.user["id"],row["nft_id"]))
                 fee_id="portals-"+str(g.user["id"])+"-"+str(rid)
                 if app.extensions['crafter_nft_refund_fee'](g.user["id"],fee_id):
-                    record("nft_withdraw_fee_refunded",{"withdrawal":rid,"fee_gram":"0.4"})
+                    record("nft_withdraw_fee_refunded",{"withdrawal":rid,"fee_gram":str(FEE_GRAM)})
                 db().execute("UPDATE portals_partner_withdrawals SET status=? WHERE id=?",
                              (state,row["id"]))
         return {"status":state,"withdrawal_id":row["portal_withdrawal_id"]}

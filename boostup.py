@@ -35,7 +35,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from flask import abort, g, jsonify, render_template, request
 
 from partner_api import plain
-from telegram_bot import TelegramUnsure, bot_api, premium_map, send_message, with_premium_emoji
+from telegram_bot import TelegramChatUnavailable, TelegramUnsure, bot_api, premium_map, send_message, with_premium_emoji
 
 SETTINGS_KEY = 'boostup_v1'
 KEY_PREFIX = 'BUP/'
@@ -92,6 +92,11 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
         CREATE INDEX IF NOT EXISTS boostup_deposits_user ON boostup_deposits(user_id,created);
         CREATE INDEX IF NOT EXISTS boostup_deposits_work ON boostup_deposits(status,next_try);
         CREATE TABLE IF NOT EXISTS boostup_lease(id INTEGER PRIMARY KEY, until BIGINT NOT NULL);
+        CREATE TABLE IF NOT EXISTS boostup_choice_delivery(
+            offer_id TEXT PRIMARY KEY, state TEXT NOT NULL, chat_version BIGINT NOT NULL DEFAULT 0,
+            hinted INTEGER NOT NULL DEFAULT 0, message_id BIGINT
+        );
+        CREATE INDEX IF NOT EXISTS boostup_choice_delivery_state ON boostup_choice_delivery(state);
         """)
         db().execute("INSERT INTO boostup_lease VALUES(1,0) ON CONFLICT(id) DO NOTHING")
     try:                                                          # how the gift came: 'relayer' (sent to the relayer, chosen in the bot) or 'transfer' (given inside Crafter)
@@ -109,6 +114,14 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
             data = {}
         data = data if isinstance(data, dict) else {}
         return {**DEFAULTS, **{key: data[key] for key in DEFAULTS if key in data}}
+
+    def boostup_account_id():
+        """The Crafter account of BoostUp (0 when it is not set). A gift given to it is a deposit: it is never anonymous."""
+        try:
+            return int(settings().get('account_id') or 0)
+        except (TypeError, ValueError):
+            return 0
+    app.extensions['crafter_boostup_account_id'] = boostup_account_id
 
     def save_settings(data):
         with db():
@@ -161,7 +174,7 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
         rows = [[{k: v for k, v in button.items() if k != 'icon_custom_emoji_id'} for button in row] for row in (markup or {}).get('inline_keyboard', [])]
         return {'inline_keyboard': rows}
 
-    def send(uid, text, buttons=None):
+    def send(uid, text, buttons=None, *, report_choice_failure=False):
         token = bot_token()
         if not token:
             return None
@@ -170,6 +183,10 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
             message['reply_markup'] = {'inline_keyboard': buttons}
         try:
             return send_message(token, message)
+        except TelegramChatUnavailable:
+            if report_choice_failure:
+                raise
+            return None
         except TelegramUnsure:
             app.logger.warning('BoostUp bot message: Telegram did not answer, it is not repeated (it may have been delivered)')
             return {'unsure': True}                              # not None: the message is not sent a second time
@@ -178,6 +195,12 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
                 if buttons:
                     message['reply_markup'] = without_icons(message['reply_markup'])
                 return bot_api(token, 'sendMessage', message)
+            except TelegramChatUnavailable:
+                if report_choice_failure:
+                    raise
+                return None
+            except TelegramUnsure:
+                return {'unsure': True}
             except Exception:
                 app.logger.warning('BoostUp bot message was not delivered')
                 return None
@@ -289,8 +312,49 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
     wake = threading.Event()
 
     # ---------------- 1. the offer after a deposit ----------------
+    def hint_to_start(uid, gift):
+        config = settings()
+        if not config['enabled'] or not config['account_id']:
+            return
+        username = str(bot_settings().get('username') or '').strip().lstrip('@')
+        hint = app.extensions.get('crafter_relayer_start_hint')
+        if hint and re.fullmatch(r'[A-Za-z0-9_]{5,32}', username):
+            hint(uid, gift, 'https://t.me/' + username + '?start=gift')
+
+    app.extensions['crafter_boostup_start_hint'] = hint_to_start
+
+    def deliver_choice(offer_id):
+        with db():
+            db().execute('BEGIN IMMEDIATE')
+            offer = db().execute("""SELECT b.user_id,b.payload,d.state,d.hinted,
+                COALESCE(s.version,0) AS chat_version
+                FROM boostup_choice_delivery d JOIN boostup_deposits b ON b.id=d.offer_id
+                LEFT JOIN telegram_private_starts s ON s.user_id=b.user_id
+                JOIN inventory i ON i.user_id=b.user_id AND i.nft_id=b.gift_id AND i.status='unlisted'
+                WHERE d.offer_id=? AND b.status='offered'
+                AND (d.state='pending' OR (d.state='waiting_start' AND COALESCE(s.version,0)>d.chat_version))""",
+                                 (offer_id,)).fetchone()
+            if not offer:
+                return
+            db().execute("UPDATE boostup_choice_delivery SET state='sending',chat_version=? WHERE offer_id=?",
+                         (offer['chat_version'], offer_id))
+        uid, gift = offer['user_id'], json.loads(offer['payload'])
+        try:
+            result = send(uid, choice_text(gift), choice_buttons(bot_token(), offer_id), report_choice_failure=True)
+        except TelegramChatUnavailable:
+            with db():
+                db().execute("UPDATE boostup_choice_delivery SET state='waiting_start',hinted=1 WHERE offer_id=?", (offer_id,))
+                started = db().execute('SELECT version FROM telegram_private_starts WHERE user_id=?', (uid,)).fetchone()
+            if not offer['hinted'] and (not started or started['version'] <= offer['chat_version']):
+                hint_to_start(uid, gift)
+            return
+        state = 'failed' if not result else 'unknown' if result.get('unsure') else 'sent'
+        with db():
+            db().execute('UPDATE boostup_choice_delivery SET state=?,message_id=? WHERE offer_id=?',
+                         (state, (result or {}).get('message_id'), offer_id))
+
     def start_offer(uid, gift):
-        """Called by the deposit monitor. True = the question «Куда отправить подарок?» was sent (the standard message is not needed)."""
+        """Take responsibility for delivering the choice instead of the standard deposit notice."""
         config = settings()
         if not config['enabled'] or not config['account_id'] or gift.get('origin') != 'telegram-deposit' or not gift.get('telegram_slug'):
             return False
@@ -302,10 +366,8 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
         with db():
             db().execute("INSERT INTO boostup_deposits(id,user_id,gift_id,payload,status,account_id,created,updated) VALUES(?,?,?,?,?,?,?,?)",
                          (offer_id, uid, gift['id'], json.dumps(gift, ensure_ascii=False), 'offered', config['account_id'], now, now))
-        if send(uid, choice_text(gift), choice_buttons(token, offer_id)) is None:
-            with db():
-                db().execute("DELETE FROM boostup_deposits WHERE id=?", (offer_id,))
-            return False
+            db().execute("INSERT INTO boostup_choice_delivery(offer_id,state) VALUES(?,'pending')", (offer_id,))
+        deliver_choice(offer_id)
         return True
 
     app.extensions['crafter_deposit_notify'] = start_offer
@@ -491,6 +553,52 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
         return {'Content-Type': 'application/json', 'User-Agent': 'Crafter-BoostUp/1', 'X-Crafter-Timestamp': stamp,
                 'X-Crafter-Signature': 'sha256=' + digest}
 
+    def relayer_status_webhook(view):
+        """Event `relayer.status`: the relayer became ready / not ready to send gifts to Telegram. Signed like deposit.delivered.
+        Sent once per change; the current state is always at GET /api/partner/v1/relayer."""
+        config = settings()
+        if not config['enabled'] or not webhook_allowed(config['webhook_url']):
+            return
+        body = {'event': 'relayer.status', 'sent': int(time.time()), 'relayer': view}
+        raw = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
+        for attempt in range(3):
+            try:
+                status, _text = post_webhook(config['webhook_url'], {**sign(config, raw), 'X-Crafter-Event': 'relayer.status'}, raw)
+                if 200 <= status < 300:
+                    return
+            except Exception:
+                pass
+            time.sleep(5 * (attempt + 1))
+        app.logger.warning('BoostUp did not accept relayer.status (%s)', view.get('state'))
+    app.extensions.setdefault('crafter_relayer_status_hooks', []).append(relayer_status_webhook)
+
+    def collection_added_webhook(collection):
+        """Event `collection.added`: a new gift collection appeared on the market and is already in GET /collections, /models and /lots."""
+        config = settings()
+        if not config['enabled'] or not webhook_allowed(config['webhook_url']):
+            return
+        floor = None
+        try:
+            value = Decimal(str(collection.get('floor_price') or '0'))
+            if collection.get('price_unit', 'GRAM') == 'TON':
+                value = value * Decimal(str(app.extensions['crafter_pack_ctx']['gram_per_ton']()))
+            floor = str(value.quantize(Decimal('0.01'))) if value > 0 else None
+        except Exception:
+            pass
+        body = {'event': 'collection.added', 'sent': int(time.time()),
+                'collection': {'id': str(collection['id']), 'name': collection.get('name'), 'image': collection.get('photo_url') or '', 'floor': floor}}
+        raw = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
+        for attempt in range(3):
+            try:
+                status, _text = post_webhook(config['webhook_url'], {**sign(config, raw), 'X-Crafter-Event': 'collection.added'}, raw)
+                if 200 <= status < 300:
+                    return
+            except Exception:
+                pass
+            time.sleep(5 * (attempt + 1))
+        app.logger.warning('BoostUp did not accept collection.added (%s)', collection.get('name'))
+    app.extensions.setdefault('crafter_new_collection_hooks', []).append(collection_added_webhook)
+
     def notify_boostup(row):
         """delivered -> credited when BoostUp answers {"ok": true}; otherwise it is repeated (10 s, 30 s, 2 min, 10 min, 30 min, then hourly)."""
         if not row or row['status'] != 'delivered':
@@ -536,6 +644,18 @@ def install_boostup(app, db, auth, audit, record, bot_settings):
             return {'busy': True}
         done = 0
         try:
+            if settings()['enabled'] and bot_token():
+                choices = db().execute("""SELECT d.offer_id FROM boostup_choice_delivery d
+                    JOIN boostup_deposits b ON b.id=d.offer_id AND b.status='offered'
+                    JOIN inventory i ON i.user_id=b.user_id AND i.nft_id=b.gift_id AND i.status='unlisted'
+                    LEFT JOIN telegram_private_starts s ON s.user_id=b.user_id
+                    WHERE d.state='pending' OR (d.state='waiting_start' AND s.version>d.chat_version)
+                    ORDER BY b.created LIMIT 10""").fetchall()
+                for choice in choices:
+                    try:
+                        deliver_choice(choice['offer_id'])
+                    except Exception as error:
+                        app.logger.warning('BoostUp choice delivery failed: %s', type(error).__name__)
             try:
                 catch_up()
             except Exception:

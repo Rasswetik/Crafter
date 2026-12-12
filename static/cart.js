@@ -36,7 +36,7 @@ function updateCartFloat() {
     button.querySelector('small').textContent = state.cart.size + ' ' + giftCountWord(state.cart.size);
 }
 function giftCountWord(n){const a=n%10,b=n%100;return b>=11&&b<=14?'подарков':a===1?'подарок':a>=2&&a<=4?'подарка':'подарков'}
-const cartGrid=filterGrid;filterGrid=function(){cartGrid();updateCartFloat()};
+const cartGrid=filterGrid;filterGrid=function(animateMarket){cartGrid(animateMarket);updateCartFloat()};
 const cartGo=go;go=async function(page){document.querySelector('#app').classList.remove('cart-view');document.querySelector('#cart-float')?.remove();await cartGo(page);restoreCart();updateCartFloat()};
 function openCart(){restoreCart();state.cartError='';state.cartBalanceLoading=true;state.cartBalanceError='';state.page='cart';document.querySelector('#app').classList.remove('craft-view');document.querySelector('#app').classList.add('cart-view');document.querySelector('#cart-float')?.remove();renderCart();refreshCartBalance()}
 function renderCart(){

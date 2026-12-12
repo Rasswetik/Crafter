@@ -190,7 +190,7 @@ async function renderOffersInbox(body) {
 function confirmOfferAction(offer, action, body) {
     const labels = {accept:'Принять оффер', decline:'Отклонить оффер', withdraw:'Отозвать оффер'};
     const text = action === 'accept' ? 'Вы получаете ' + money((resalePriceCents(offer.price) -
-        Math.floor((resalePriceCents(offer.price) * 4 + 50) / 100)) / 100) + ' GRAM после комиссии 4%.' :
+        Math.floor((resalePriceCents(offer.price) * 2 + 50) / 100)) / 100) + ' GRAM после комиссии 2%.' :
         'Сумма оффера вернётся покупателю. Комиссия за отправку удерживается.';
     sheet(labels[action], `<p class="sub">${text}</p><button type="button" class="primary" data-confirm-offer>${labels[action]}</button>`);
     const button = appSheet.querySelector('[data-confirm-offer]');
@@ -231,8 +231,8 @@ async function acceptCollectionOffer(collection, offer) {
         renderInventoryPicker({title:'Выберите подарок для продажи', inventory:matching, ids:new Set(), limit:1,
             onCancel:closeSheet, onApply:ids => {
                 const giftId = [...ids][0];
-                const proceeds = resalePriceCents(offer.price_gram) - Math.floor((resalePriceCents(offer.price_gram) * 4 + 50) / 100);
-                sheet('Продать по офферу', `<p class="sub">Вы получаете ${money(proceeds / 100)} GRAM после комиссии 4%.</p>
+                const proceeds = resalePriceCents(offer.price_gram) - Math.floor((resalePriceCents(offer.price_gram) * 2 + 50) / 100);
+                sheet('Продать по офферу', `<p class="sub">Вы получаете ${money(proceeds / 100)} GRAM после комиссии 2%.</p>
                     <button type="button" class="primary" data-confirm-offer>Подтвердить</button>`);
                 const button = appSheet.querySelector('[data-confirm-offer]');
                 button.onclick = () => performOfferAction(offer.id, 'accept', {button, giftId});

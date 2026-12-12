@@ -39,6 +39,40 @@ def install_nft_grant(app, db, auth, record, audit):
         owns = app.extensions.get('crafter_thermos_owns')
         return bool(owns and owns(slug))
 
+    @app.get('/api/admin/users/<int:uid>/nft-gift/preview')
+    @auth(admin=True)
+    def preview_nft_by_link(uid):
+        """What the link points to and whether it can be given, before the admin presses the button. Changes nothing."""
+        found = LINK.fullmatch(str(request.args.get('link') or '').strip())
+        if not found:
+            abort(400, description='Нужна ссылка на подарок вида https://t.me/nft/PlushPepe-1234')
+        player(uid)
+        slug = found.group(1) + '-' + found.group(2)
+        info = {'slug': slug, 'name': re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', found.group(1)), 'number': int(found.group(2)),
+                'image': 'https://nft.fragment.com/gift/' + slug.lower() + '.webp', 'model': '', 'backdrop': '', 'source': None, 'owner': None,
+                'relayer_error': False}
+        row = db().execute("SELECT i.user_id,i.payload,u.username FROM inventory i LEFT JOIN users u ON u.id=i.user_id WHERE lower(i.payload) LIKE ?",
+                           ('%' + slug.lower() + '%',)).fetchall()
+        for item in row:
+            try:
+                if str(json.loads(item['payload']).get('telegram_slug') or '').lower() == slug.lower():
+                    info['owner'] = {'id': str(item['user_id']), 'username': item['username'] or ''}
+                    return info
+            except ValueError:
+                continue
+        entry = None
+        try:
+            entry = on_relayer(slug)
+        except Exception:
+            info['relayer_error'] = True
+        if entry is not None:
+            from telegram_deposits import gift_payload
+            gift = gift_payload(entry) or {}
+            info.update(source='relayer', model=gift.get('model') or '', backdrop=gift.get('backdrop') or '', name=gift.get('name') or info['name'])
+        elif thermos_has(slug):
+            info['source'] = 'thermos'
+        return info
+
     @app.post('/api/admin/users/<int:uid>/nft-gift')
     @auth(admin=True)
     def grant_nft_by_link(uid):
@@ -95,6 +129,8 @@ def install_nft_grant(app, db, auth, record, audit):
         with db():
             db().execute('BEGIN IMMEDIATE')
             ids = [app.extensions['crafter_grant_pack'](uid, pack_id, 'admin') for _ in range(count)]
+            short = app.extensions.get('crafter_pack_short')
+            record('pack_granted', {'pack_id': pack_id, 'title': ((short(pack_id) if short else None) or {}).get('title') or pack_id, 'count': count}, uid=uid)
         audit('Pack %s x%d granted to %d' % (pack_id, count, uid))
         return {'ok': True, 'pack_ids': ids}
 

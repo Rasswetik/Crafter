@@ -34,19 +34,37 @@ def build(base):
                 'Lot': {'type': 'object', 'properties': {'lot_id': {'type': 'string', 'example': 'crafter-9f2c…'}, 'source': {'type': 'string', 'enum': ['crafter', 'market']},
                                                          'market': {'type': 'string', 'example': 'Thermos'}, 'collection': {'type': 'string'}, 'number': {'type': 'integer'}, 'model': {'type': 'string'},
                                                          'backdrop': {'type': 'string'}, 'symbol': {'type': 'string'}, 'image': {'type': 'string'}, 'price': money, 'price_nano': {'type': 'string'}}},
+                'RelayerStatus': {'type': 'object', 'properties': {'ok': {'type': 'boolean'}, 'relayer': {'type': 'object', 'properties': {
+                    'state': {'type': 'string', 'enum': ['ready', 'not_ready']}, 'ready': {'type': 'boolean'},
+                    'reason': {'type': 'string', 'nullable': True, 'enum': ['not_connected', 'session_invalid', 'session_age_unknown', 'session_too_new', None]},
+                    'message': {'type': 'string'}, 'withdrawals_to_telegram': {'type': 'boolean'},
+                    'session_created': {'type': 'integer', 'nullable': True}, 'session_age_days': {'type': 'number', 'nullable': True},
+                    'ready_at': {'type': 'integer', 'nullable': True}, 'ready_in_seconds': {'type': 'integer'},
+                    'checked': {'type': 'integer', 'nullable': True}, 'username': {'type': 'string', 'nullable': True}}}}},
                 'Gift': {'type': 'object', 'properties': {'gift_id': {'type': 'string'}, 'name': {'type': 'string'}, 'number': {'type': 'integer'}, 'model': {'type': 'string'},
                                                           'status': {'type': 'string', 'enum': ['unlisted', 'listed']}, 'listing_price': {'type': 'string', 'nullable': True}}},
             },
         },
         'paths': {
-            '/account': get('Аккаунт и баланс', 'Баланс в GRAM, права ключа и режим работы (`test` или `work`).'),
-            '/collections': get('Коллекции', 'Все коллекции каталога с минимальной ценой (флор) в GRAM.'),
-            '/models': get('Модели коллекции', 'Модели с картинками, а также фоны и узоры.', [q('collection', 'ID или название коллекции', True)]),
-            '/lots': get('Лоты', 'Лоты Crafter и подключённого маркета вместе, дешёвые первыми. Паки в список не попадают.',
-                         [q('collection', 'ID или название коллекции. Без него — лоты всех коллекций сразу (до 500 на страницу, поле complete)'), q('model', 'Название модели'), q('number', 'Номер подарка'),
+            '/account': get('Аккаунт и баланс', 'Баланс в GRAM, права ключа, режим работы (`test` или `work`) и состояние релейера `relayer` (как в GET /relayer).'),
+            '/relayer': get('Состояние релейера', 'Готов ли релейер Crafter выводить подарки в Telegram. `state`: `ready` — сессия действительна и старше 7 дней, '
+                            'подарки уходят в Telegram; `not_ready` — вывод подарков с маркета в Telegram сейчас невозможен (заявки POST /withdraw принимаются как обычно, но могут задержаться или не пройти; '
+                            'ответ POST /withdraw тогда содержит `warning`). '
+                            '`reason`: not_connected, session_invalid, session_age_unknown, session_too_new. Для session_too_new есть `ready_at` (unix-время) и `ready_in_seconds`. '
+                            'Только для информации: ничего не блокирует. При смене состояния Crafter шлёт webhook `relayer.status` (если настроен webhook BoostUp).',
+                            schema={'$ref': '#/components/schemas/RelayerStatus'}),
+            '/collections': get('Коллекции', 'Все коллекции каталога с минимальной ценой (флор) в GRAM. Список живой: новая коллекция маркета появляется здесь '
+                                'в течение ~3 минут после выхода (не храните список у себя дольше нескольких минут). О новой коллекции также приходит webhook `collection.added`.'),
+            '/models': get('Модели коллекции', 'Модели с картинками, а также фоны и узоры. Для новых коллекций модели берутся прямо с маркета.', [q('collection', 'ID или название коллекции', True)]),
+            '/lots': get('Лоты', 'Лоты Crafter и подключённого маркета. Паки в список не попадают. С `collection` выдаются ВСЕ лоты коллекции постранично: '
+                         'фильтры model/backdrop/symbol и сортировка применяются на самом маркете, `total` — настоящее число лотов, `has_more` — есть ли следующая страница. '
+                         'Сначала идут лоты игроков Crafter, затем лоты маркета, каждая часть в порядке `sort`. Без `collection` — до 500 дешёвых лотов всех коллекций из кэша (поле complete).',
+                         [q('collection', 'ID или название коллекции'), q('model', 'Модель; несколько через запятую. Регистр не важен'),
+                          q('backdrop', 'Фон, например Black; несколько через запятую'), q('symbol', 'Узор; несколько через запятую'), q('number', 'Номер подарка'),
                           q('source', 'all, crafter или market', schema={'type': 'string', 'enum': ['all', 'crafter', 'market']}),
                           q('market', 'Фильтр по маркету: crafter, thermos, либо биржа за ним (portals, tonnel, mrkt). Без параметра — все'),
-                          q('sort', 'price_asc или price_desc'), q('page', 'Страница, с 1', schema={'type': 'integer'}), q('limit', 'До 50', schema={'type': 'integer'})]),
+                          q('sort', 'price_asc (по умолчанию), price_desc, number_asc, number_desc', schema={'type': 'string', 'enum': ['price_asc', 'price_desc', 'number_asc', 'number_desc']}),
+                          q('page', 'Страница, с 1', schema={'type': 'integer'}), q('limit', 'До 50 с collection, до 500 без', schema={'type': 'integer'})]),
             '/lots/{lot_id}': get('Один лот, проверенный сейчас', 'available — лот в продаже; если нет, reason: sold_or_unlisted, not_listed, own_lot, not_on_relayer, not_deliverable, not_in_market, sold_or_price_changed.',
                                   [{'name': 'lot_id', 'in': 'path', 'required': True, 'schema': {'type': 'string'}}]),
             '/operations': get('Последние операции ключа', 'До 100 операций; status=processing показывает зависшие. Нужны, чтобы узнать итог операции, ответ на которую потерян.',
@@ -83,8 +101,8 @@ def build(base):
             '/ton/withdrawals/{withdrawal_id}': get('Статус вывода TON', 'Одна заявка. Опрашивайте раз в 10–30 секунд, пока status не станет done.', [{'name': 'withdrawal_id', 'in': 'path', 'required': True, 'schema': {'type': 'string'}}]),
             '/ton/withdraw': post('Вывести GRAM в TON', 'Списывает GRAM с баланса и отправляет TON на подключённый кошелёк. Сумма в GRAM с точностью до 0,01. Лимиты и суточный лимит те же, что в приложении.',
                                   {'type': 'object', 'required': ['gram'], 'properties': {'gram': money}}, {'type': 'object'}),
-            '/transfer': post('Передать подарок', 'Бесплатно передаёт подарок игроку Crafter по Telegram ID. Получатель должен хотя бы раз открыть Crafter. С pay_withdraw_fee=true вы платите 0,4 GRAM за вывод, и Crafter сразу выводит подарок получателю в Telegram (при неудаче подарок остаётся у него в Crafter, а комиссия возвращается ему).',
+            '/transfer': post('Передать подарок', 'Бесплатно передаёт подарок игроку Crafter по Telegram ID. Получатель должен хотя бы раз открыть Crafter. С pay_withdraw_fee=true вы платите 0,55 GRAM за вывод, и Crafter сразу выводит подарок получателю в Telegram (при неудаче подарок остаётся у него в Crafter, а комиссия возвращается ему).',
                               {'type': 'object', 'required': ['gift_id', 'telegram_id'], 'properties': {'gift_id': {'type': 'string'}, 'telegram_id': {'type': 'string', 'example': '123456789'},
-                               'pay_withdraw_fee': {'type': 'boolean', 'default': False, 'description': 'Оплатить вывод подарка получателю (0,4 GRAM с вашего баланса)'}}}, {'type': 'object'}),
+                               'pay_withdraw_fee': {'type': 'boolean', 'default': False, 'description': 'Оплатить вывод подарка получателю (0,55 GRAM с вашего баланса)'}}}, {'type': 'object'}),
         },
     }

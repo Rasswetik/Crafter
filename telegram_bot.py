@@ -24,6 +24,18 @@ class TelegramUnsure(BadGateway):
     """The request may or may not have reached Telegram (timeout, lost answer). A message must not be sent again blindly: it could arrive twice."""
 
 
+class TelegramChatUnavailable(BadGateway):
+    """Telegram explicitly denied a private message until the user opens or unblocks the bot."""
+
+
+def chat_unavailable(code, description):
+    return (code == 400 and description == 'bad request: chat not found' or
+            code == 403 and description in (
+                "forbidden: bot can't initiate conversation with a user",
+                'forbidden: bot was blocked by the user',
+            ))
+
+
 def bot_api(token, method, payload, sticker=None):
     if sticker is None:
         body = json.dumps(payload).encode()
@@ -45,6 +57,13 @@ def bot_api(token, method, payload, sticker=None):
     except HTTPError as error:
         if error.code in (401, 404) and method == 'getMe':
             abort(400, description='Telegram отклонил токен бота')
+        if method == 'sendMessage' and error.code in (400, 403):
+            try:
+                description = str(json.load(error).get('description', '')).lower()
+            except (ValueError, OSError, AttributeError):
+                description = ''
+            if chat_unavailable(error.code, description):
+                raise TelegramChatUnavailable() from None
         abort(502, description='Telegram отклонил запрос к Bot API')
     except (URLError, TimeoutError, ValueError, OSError):
         raise TelegramUnsure(description='Telegram Bot API временно недоступен')
@@ -132,6 +151,8 @@ def send_message(token, message):
         if fancy != text:
             try:
                 return bot_api(token, 'sendMessage', {**message, 'text': fancy})
+            except TelegramChatUnavailable:
+                raise
             except TelegramUnsure:
                 raise                                  # it may be delivered already: a second message would be a duplicate
             except Exception:
@@ -277,17 +298,28 @@ def notify_creator(config, user_id, text, number, origin, default_token):
     return True
 
 
-def notify_withdrawal(config, recipient, gift, ok, reason, default_token, via=''):
-    """Tell a player how their gift withdrawal ended: the receipt (like marketplace bots send it, with the collectible preview) or the reason."""
+def notify_withdrawal(config, recipient, gift, ok, reason, default_token, via='', other=''):
+    """Tell a player how their gift withdrawal ended: the receipt (like marketplace bots send it, with the collectible preview) or the reason.
+    via='sent_to_other': the sender's receipt, the gift went to `other`'s Telegram; via='received': the receiver's message, the gift came from `other`."""
     token = config.get('token') or default_token
     if not token:
         return
     url = nft_link(gift)
-    if ok and via == 'thermos':
+    who = ('@' + escape(str(other).lstrip('@'))) if other else ''
+    if ok and via == 'sent_to_other':
+        text = ('✅ Подарок ' + gift_label(gift) + ' выведен из Crafter и отправлен в Telegram ' + (who or 'получателю') + '.')
+    elif ok and via == 'received':
+        text = ('🎁 Вам в Telegram пришёл подарок ' + gift_label(gift) + (' от ' + who if who else '') +
+                ' через Crafter. Он уже в вашем профиле Telegram.')
+    elif ok and via == 'thermos':
         text = ('🎁 Подарок ' + gift_label(gift) + ' успешно передан в ваш Thermos.\n\n'
                 'Чтобы получить его в Telegram, откройте бота @thermos → «Мои подарки» → выберите подарок и нажмите «Вывести».\n\n' + escape(WARNING_TEXT))
     elif ok:
         text = '🎁 Подарок ' + gift_label(gift) + ' успешно выведен из Crafter и отправлен вам в Telegram.\n\n' + escape(WARNING_TEXT)
+    elif via in ('relayer-stars', 'relayer-stars-refunded'):
+        text = ('❌ Вывод <b>' + gift_label(gift, linked=False) + '</b> не удался: '
+                'у релеера не хватает ⭐ звёзд для передачи\n\n🎁 Подарок снова в Хранилище')
+        text += ', комиссия вернулась.' if via == 'relayer-stars-refunded' else '.'
     else:
         text = ('❌ <b>Вывод не выполнен</b>' + chr(10) + gift_label(gift, linked=False) + ' возвращён в «Мои подарки».' +
                 (chr(10) + chr(10) + 'Причина: ' + escape(str(reason)) if reason else ''))
@@ -295,6 +327,12 @@ def notify_withdrawal(config, recipient, gift, ok, reason, default_token, via=''
                'link_preview_options': {'url': url, 'prefer_large_media': True, 'show_above_text': False} if (ok and url) else {'is_disabled': True}}
     if ok and url:
         message['reply_markup'] = {'inline_keyboard': [[{'text': 'Открыть ссылку', 'url': url}]]}
+    elif not ok and via in ('relayer-stars', 'relayer-stars-refunded'):
+        app_url = config.get('app_url') or os.getenv('RENDER_EXTERNAL_URL') or os.getenv('PUBLIC_APP_URL') or ''
+        if https_url(app_url):
+            query = urlencode({'gift': gift['id']}) if gift.get('id') else ''
+            storage = urlsplit(app_url)._replace(path='/gifts', query=query, fragment='').geturl()
+            message['reply_markup'] = {'inline_keyboard': [[{'text': 'Хранилище', 'web_app': {'url': storage}}]]}
     send_message(token, message)
 
 
@@ -550,13 +588,18 @@ def notify_gift_purchase(config, buyer, gift, price, default_token):
 
 
 
-def install_telegram_bot(app, db, auth, audit):
+def install_telegram_bot(app, db, auth, audit, primary_admin_id=None):
+    from telegram_support import COMMANDS, install_telegram_support, ticket_commands
+
     lock = threading.Lock()
     with app.app_context(), db():
         db().executescript('''CREATE TABLE IF NOT EXISTS telegram_start_updates
                        (bot_id INTEGER, update_id INTEGER, created INTEGER, PRIMARY KEY(bot_id, update_id));
+                       CREATE TABLE IF NOT EXISTS telegram_private_starts
+                       (user_id BIGINT PRIMARY KEY, version BIGINT NOT NULL);
                        CREATE TABLE IF NOT EXISTS telegram_emoji
                        (id TEXT PRIMARY KEY, emoji TEXT NOT NULL, thumbnail TEXT, grp TEXT NOT NULL DEFAULT '', added BIGINT NOT NULL DEFAULT 0)''')
+    support_callback, support_message = install_telegram_support(app, db, lambda *args: bot_api(*args), primary_admin_id)
 
     def library_map():
         """base emoji -> custom emoji id of the imported GiftNews_icons set (group names that contain GiftNews, or the whole library when it is one set)."""
@@ -856,6 +899,9 @@ def install_telegram_bot(app, db, auth, audit):
                                         'allowed_updates': ['message', 'callback_query'], 'max_connections': 1})
             config.update(bot_id=bot_id, username=bot.get('username', ''), secret=secret, webhook_url=url)
             save(config)
+            bot_api(token, 'setMyCommands', COMMANDS)
+            if primary_admin_id:
+                bot_api(token, 'setMyCommands', ticket_commands(primary_admin_id))
             audit('Telegram bot webhook connected')
             return public_settings(config)
 
@@ -890,6 +936,8 @@ def install_telegram_bot(app, db, auth, audit):
             abort(400)
         callback = update.get('callback_query')
         if isinstance(callback, dict):
+            if support_callback(token_for(config), bot_id, callback):
+                return {'ok': True}
             handler = app.extensions.get('crafter_bot_callback')
             if handler:
                 def handle():
@@ -907,12 +955,16 @@ def install_telegram_bot(app, db, auth, audit):
         if not isinstance(message, dict):
             return {'ok': True}
         chat = message.get('chat')
-        if not isinstance(chat, dict) or not isinstance(message.get('text'), str):
+        if not isinstance(chat, dict):
             return {'ok': True}
         if chat.get('type') != 'private' or type(chat.get('id')) is not int:
             return {'ok': True}
-        parts = message.get('text', '').split(maxsplit=1)
         username = config['username'].lower()
+        if support_message(token_for(config), bot_id, update['update_id'], message, username):
+            return {'ok': True}
+        if not isinstance(message.get('text'), str):
+            return {'ok': True}
+        parts = message['text'].split(maxsplit=1)
         command = parts[0].lower() if parts else ''
         is_api = command in ('/api', f'/api@{username}')
         if not parts or (command not in ('/start', f'/start@{username}') and not is_api):
@@ -932,6 +984,22 @@ def install_telegram_bot(app, db, auth, audit):
             with db():
                 db().execute('INSERT INTO telegram_start_updates VALUES(?, ?, ?) ON CONFLICT DO NOTHING', (bot_id, update_id, int(time.time())))
             return {'ok': True}
+        sender = message.get('from')
+        if (isinstance(sender, dict) and type(sender.get('id')) is int and sender['id'] == chat['id']
+                and sender['id'] > 0 and not sender.get('is_bot')):
+            # the player is written to the database at /start, not only when the mini app is opened (same rows as the login of the app)
+            try:
+                with db():
+                    db().execute('INSERT INTO users VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE '
+                                 'SET name=excluded.name,username=excluded.username',
+                                 (sender['id'], str(sender.get('first_name') or '')[:128],
+                                  str(sender.get('username') or '')[:64], None, int(time.time())))
+                    if not app.config['DEMO_MODE']:
+                        db().execute('INSERT INTO demo_accounts VALUES(?,?) ON CONFLICT DO NOTHING', (sender['id'], '0'))
+                    db().execute('INSERT INTO telegram_private_starts VALUES(?,1) ON CONFLICT(user_id) DO UPDATE '
+                                 'SET version=telegram_private_starts.version+1', (sender['id'],))
+            except Exception:
+                app.logger.warning('Telegram /start: the player could not be saved')
         keyboard = []
         for button in config['buttons']:
             url = button['url'] or app_url(config)

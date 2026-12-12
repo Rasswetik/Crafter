@@ -28,7 +28,8 @@ function openAdminPage() {
 async function api(path, body) {
     const controller = new AbortController();
     const upload = body instanceof FormData;
-    const timer = setTimeout(() => controller.abort(), upload ? 45000 : path.startsWith('market') ? 18000 : 12000);
+    const purchase = body !== undefined && /^(?:thermos|portals|resale|local|local\/cart|market\/test)\/buy$/.test(path);
+    const timer = setTimeout(() => controller.abort(), purchase ? 115000 : upload ? 45000 : path.startsWith('market') ? 18000 : 12000);
     try {
         const headers = {'X-Telegram-Init-Data': telegramInitData()};
         if (!headers['X-Telegram-Init-Data'] && crafterWebSession()) headers['X-Crafter-Web-Session'] = crafterWebSession();
@@ -36,6 +37,7 @@ async function api(path, body) {
         const response = await fetch('/api/' + path, {
             method: body === undefined ? 'GET' : 'POST', signal: controller.signal, headers,
             body: upload ? body : JSON.stringify(body),
+            keepalive: purchase,
         });
         const data = await response.json();
         if (!response.ok) {
@@ -56,6 +58,11 @@ async function api(path, body) {
         }
         return data;
     } catch (error) {
+        if (purchase && (!error.status || error.status >= 500)) {
+            const uncertain = Error('Подтверждение покупки ещё не получено. Проверьте историю операций.');
+            uncertain.uncertain = true;
+            throw uncertain;
+        }
         if (error.name === 'AbortError') throw Error('Сервер долго не отвечает. Попробуйте ещё раз.');
         throw error;
     } finally {
@@ -84,6 +91,7 @@ let sheetCloseTimer;
 let sheetPressOutside = false;
 
 function sheet(title, html) {
+    if (appSheet.hasAttribute('data-purchase-pending')) return;
     clearTimeout(sheetCloseTimer);
     appSheet.classList.remove('sheet-closing', 'transfer-picker-sheet', 'transfer-recipient-sheet', 'gift-deposit-sheet', 'staking-tutorial-sheet', 'staking-picker-sheet', 'resale-editor-sheet', 'wallet-filter-sheet');
     document.querySelector('#sheet-title').textContent = title;
@@ -92,7 +100,7 @@ function sheet(title, html) {
 }
 
 function closeSheet() {
-    if (!appSheet.open || appSheet.classList.contains('sheet-closing')) return;
+    if (!appSheet.open || appSheet.hasAttribute('data-purchase-pending') || appSheet.classList.contains('sheet-closing')) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
         appSheet.close();
         return;
@@ -123,6 +131,11 @@ document.addEventListener('touchend', event => endSheetPress(event.changedTouche
 appSheet.addEventListener('click', event => {
     if (event.target === appSheet && event.detail && outsideSheet(event)) closeSheet();
 });
+appSheet.addEventListener('click', event => {
+    if (!appSheet.hasAttribute('data-purchase-pending')) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+}, true);
 appSheet.addEventListener('cancel', event => {event.preventDefault(); closeSheet();});
 // Restore live messages when a modal closes before their timer completes.
 appSheet.addEventListener('close', () => {
@@ -146,7 +159,58 @@ function crafterLoading(page = '') {
         </div>
     </div>`;
 }
-async function go(page){if(state.crafting)return;if(page==='admin')return openAdminPage();state.page=page;nav();const el=document.querySelector('#main');el.innerHTML=crafterLoading(page);try{if(page==='market'){clearTimeout(filterTimer);filterRequest++;const data=await api('market?'+marketParams());if(state.page!==page)return;state.marketFilterPending=false;state.marketCursor=data.next_offset||20;state.marketHasMore=data.has_more??data.gifts.length>=20;state.marketWarning=data.warning||'';state.marketFloorGram=data.collection_floor_gram;state.marketFacets=data.facets||{};state.marketUnit=data.price_unit||'TON';if(data.sort_by)state.order=data.sort_by;state.gifts=data.gifts;state.source=data.source||(data.demo?'demo':'portals');renderMarket()}if(page==='gifts'){const [inventory, me]=await Promise.all([api('inventory'),api('me')]);if(state.page!==page)return;state.inventory=inventory.gifts;state.me=me;renderGifts()}if(page==='craft'){state.inventory=(await api('inventory')).gifts;if(state.page!==page)return;renderCraft();updateCraftQuote()}if(page==='profile'){await refreshMe();if(state.page===page)renderProfile()}}catch(e){el.innerHTML=`${page === 'market' ? resaleMarketTabs() : ''}<div class="error">${esc(e.message)}</div><button class="secondary" onclick="go('${page}')">Повторить</button>`}}
+async function go(page) {
+    if (state.crafting) return;
+    if (page === 'admin') return openAdminPage();
+    state.page = page;
+    nav();
+    const el = document.querySelector('#main');
+    el.innerHTML = crafterLoading(page);
+    let ticket;
+    try {
+        if (page === 'market') {
+            clearTimeout(filterTimer);
+            ticket = ++filterRequest;
+            let data = await api('market?' + marketParams());
+            if (state.page !== page || ticket !== filterRequest) return;
+            if (shouldOpenThermos(data)) {
+                state.marketSource = 'portals';
+                state.order = 'listed_at desc';
+                data = await api('market?' + marketParams());
+                if (state.page !== page || ticket !== filterRequest) return;
+            }
+            state.marketFilterPending = false;
+            state.marketCursor = data.next_offset || 20;
+            state.marketHasMore = data.has_more ?? data.gifts.length >= 20;
+            state.marketWarning = data.warning || '';
+            state.marketFloorGram = data.collection_floor_gram;
+            state.marketFacets = data.facets || {};
+            state.marketUnit = data.price_unit || 'TON';
+            if (data.sort_by) state.order = data.sort_by;
+            state.gifts = data.gifts;
+            state.source = data.source || (data.demo ? 'demo' : 'portals');
+            renderMarket();
+        } else if (page === 'gifts') {
+            const [inventory, me] = await Promise.all([api('inventory'), api('me')]);
+            if (state.page !== page) return;
+            state.inventory = inventory.gifts;
+            state.me = me;
+            renderGifts();
+        } else if (page === 'craft') {
+            const inventory = await api('inventory');
+            if (state.page !== page) return;
+            state.inventory = inventory.gifts;
+            renderCraft();
+            updateCraftQuote();
+        } else if (page === 'profile') {
+            await refreshMe();
+            if (state.page === page) renderProfile();
+        }
+    } catch (error) {
+        if (state.page !== page || (ticket !== undefined && ticket !== filterRequest)) return;
+        el.innerHTML = `${page === 'market' ? resaleMarketTabs() : ''}<div class="error">${esc(error.message)}</div><button class="secondary" onclick="go('${page}')">Повторить</button>`;
+    }
+}
 function demoNote(){return state.me?.demo?'<div class="demo-label">ДЕМО · тестовые цены и подарки</div>':''}
 function card(g,action='detail'){return `<article class="gift"><button class="art" style="width:100%;padding:0" onclick="${action}(${arg(g.id)})" aria-label="${esc(g.name)}"><img ${giftPicture(g)} alt="${esc(g.name)}" loading="lazy"><span class="badge">${esc(g.model||'GIFT')}</span></button><h3>${esc(g.name)}</h3><p class="number">#${esc(g.number)}</p><button class="price" onclick="${action}(${arg(g.id)})">${money(g.price)} ◆</button></article>`}
 function filters(){return `<div class="search"><label class="search-box">${icon('search')}<input aria-label="Быстрый поиск" placeholder="Быстрый поиск" value="${esc(state.query)}" oninput="state.query=this.value;filterGrid()"></label><button class="circle" onclick="state.list=!state.list;filterGrid()" aria-label="Изменить вид">${icon('grid')}</button></div><div class="filters"><button class="sort" onclick="state.sort=!state.sort;filterGrid()" aria-label="Сортировать по цене">↕</button>${['collection','model','backdrop'].map((k,i)=>`<select id="filter-${k}" aria-label="${['Коллекция','Модель','Фон'][i]}" onchange="state.${k}=this.value;filterGrid()"><option value="">${['Коллекция','Модель','Фон'][i]}</option>${[...new Set((state.page==='gifts'?state.inventory:state.gifts).map(g=>k==='collection'?g.name:g[k]))].filter(Boolean).map(v=>`<option ${state[k]===v?'selected':''}>${esc(v)}</option>`).join('')}</select>`).join('')}</div>`}

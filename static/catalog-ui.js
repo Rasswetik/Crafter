@@ -27,7 +27,7 @@ function resetCatalogDraft() {
 }
 
 const priorSheet=sheet;sheet=function(title,html){document.querySelector('#sheet').classList.remove('catalog-sheet');priorSheet(title,html)};
-const CRAFTER_CRAFT_KEYS=new Set(['jingle bells','jungle bells','puff mask','myth mask','resistance dog','desk calendar']);
+const CRAFTER_CRAFT_KEYS=new Set(['jingle bells','jungle bells','puff mask','myth mask','resistance dog','desk calendar','trojan horse','hoarse horse','hoarse horses']);
 let catalogCraftOnly=false,catalogPreviousSelection='';
 function catalogToggleCraft(){
  if(state.sheetKind!=='collection')return;
@@ -153,8 +153,12 @@ function catalogRowArtwork(row) {
 }
 function renderCatalogRows(query){
     const target=document.querySelector('#catalog-rows');if(!target)return;
-    const rows=state.catalogRows.filter(r=>String(r.name||'').toLowerCase().includes(String(query||'').toLowerCase())&&
-       (!catalogCraftOnly||CRAFTER_CRAFT_KEYS.has(String(r.name||'').trim().toLowerCase())));
+    const term = String(query || '').trim().toLowerCase();
+    const rows = state.catalogRows.filter(row => {
+        const name = String(row.name || '').trim().toLowerCase();
+        const alias = state.sheetKind === 'collection' && /^hoarse horses?$/.test(name) ? 'trojan horse' : '';
+        return (name.includes(term) || alias.includes(term)) && (!catalogCraftOnly || CRAFTER_CRAFT_KEYS.has(name));
+    });
     target.innerHTML=rows.length?rows.map(r=>
         '<button class="catalog-row" onclick="pickCatalogRow('+arg(r.value)+')">'+
         (state.sheetKind==='target'?'':'<span class="catalog-check '+(catalogRowSelected(r.value)?'checked':'')+'">'+
@@ -433,6 +437,7 @@ detail = function (id) {
 };
 
 function showGiftDetail(gift, source) {
+    if (state.buying) return;
     const own = source === 'inventory';
     const listed = own && gift.status === 'listed';
     state.detailGift = gift;
@@ -505,7 +510,7 @@ function showGiftDetail(gift, source) {
     const panel = document.querySelector('#sheet-body .product-properties');
     const art = document.querySelector('#sheet-body .portal-product');
     const feeLabel = document.querySelector('#sheet-body [data-offer-button-fee]');
-    if (feeLabel) api('offers').then(data => {
+    if (feeLabel) giftOfferFee().then(data => {
         if (feeLabel.isConnected && state.detailGift === gift) {
             feeLabel.textContent = money(data.fee_gram) + ' GRAM';
         }
@@ -520,12 +525,54 @@ function showGiftDetail(gift, source) {
     });
 };
 
+let giftOfferFeeCache;
+function giftOfferFee() {
+    const user = state.me?.user?.id;
+    if (giftOfferFeeCache && giftOfferFeeCache.user === user && giftOfferFeeCache.expires > Date.now()) return giftOfferFeeCache.request;
+    const cache = {user, expires: Date.now() + 30000};
+    cache.request = api('offers').catch(error => {
+        if (giftOfferFeeCache === cache) giftOfferFeeCache = null;
+        throw error;
+    });
+    giftOfferFeeCache = cache;
+    return cache.request;
+}
+
 function refreshFilteredPage(){if(state.page==='gifts')renderGifts();else renderMarket()}
-const serverFilterGrid=filterGrid;filterGrid=function(){if(state.page!=='gifts')return serverFilterGrid();const original=state.inventory;state.inventory=original.filter(g=>(state.minPrice===''||Number(g.price)>=Number(state.minPrice))&&(state.maxPrice===''||Number(g.price)<=Number(state.maxPrice)));const order=state.order||'listed_at desc';if(order==='price asc'||order==='price desc')state.inventory.sort((a,b)=>(Number(a.price)-Number(b.price))*(order==='price asc'?1:-1));if(order.startsWith('external_collection_number'))state.inventory.sort((a,b)=>(Number(a.number)-Number(b.number))*(order.endsWith('asc')?1:-1));if(order.startsWith('model_rarity'))state.inventory.sort((a,b)=>((a.rarity?.model??Infinity)-(b.rarity?.model??Infinity))*(order.endsWith('asc')?1:-1));try{return serverFilterGrid()}finally{state.inventory=original}};
+const serverFilterGrid=filterGrid;filterGrid=function(animateMarket){if(state.page!=='gifts')return serverFilterGrid(animateMarket);const original=state.inventory;state.inventory=original.filter(g=>(state.minPrice===''||Number(g.price)>=Number(state.minPrice))&&(state.maxPrice===''||Number(g.price)<=Number(state.maxPrice)));const order=state.order||'listed_at desc';if(order==='price asc'||order==='price desc')state.inventory.sort((a,b)=>(Number(a.price)-Number(b.price))*(order==='price asc'?1:-1));if(order.startsWith('external_collection_number'))state.inventory.sort((a,b)=>(Number(a.number)-Number(b.number))*(order.endsWith('asc')?1:-1));if(order.startsWith('model_rarity'))state.inventory.sort((a,b)=>((a.rarity?.model??Infinity)-(b.rarity?.model??Infinity))*(order.endsWith('asc')?1:-1));try{return serverFilterGrid()}finally{state.inventory=original}};
 
 const localRequestIds=new Map();
 function paymentRequestId(key){if(localRequestIds.has(key))return localRequestIds.get(key);let rid;try{rid=sessionStorage.getItem(key)}catch{}if(!rid){if(globalThis.crypto?.randomUUID)rid=crypto.randomUUID();else if(globalThis.crypto?.getRandomValues)rid=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');else rid=Date.now().toString(36)+Math.random().toString(36).slice(2);try{sessionStorage.setItem(key,rid)}catch{}}localRequestIds.set(key,rid);return rid}
 function purchaseError(message){let el=document.querySelector('#purchase-error');if(!el){el=document.createElement('p');el.id='purchase-error';el.className='purchase-error';el.setAttribute('role','alert');document.querySelector('#sheet-body')?.appendChild(el)}el.textContent=message}
+function setGiftPurchasePending(pending, button) {
+    if (pending) {
+        clearTimeout(sheetCloseTimer);
+        appSheet.classList.remove('sheet-closing');
+    }
+    appSheet.toggleAttribute('data-purchase-pending', pending);
+    const close = appSheet.querySelector('.sheet-head .close');
+    if (close) close.disabled = pending;
+    if (!button) return;
+    const label = button.querySelector('span');
+    if (label) label.textContent = pending ? 'Покупаем подарок…' : 'Buy Gift';
+    button.disabled = pending;
+    if (pending) button.setAttribute('aria-busy', 'true');
+    else button.removeAttribute('aria-busy');
+}
+
+async function submitGiftPurchase(endpoint, data) {
+    try {
+        return await api(endpoint, data);
+    } catch (error) {
+        if (!['thermos/buy', 'portals/buy'].includes(endpoint) || (!error.uncertain && error.status !== 409)) throw error;
+        const statusPath = endpoint.replace('/buy', '/purchase/') + encodeURIComponent(data.request_id);
+        const result = await api(statusPath).catch(() => null);
+        if (result?.status === 'complete') return result;
+        if (result?.status === 'review' || result?.status === 'processing') return result;
+        throw error;
+    }
+}
+
 async function localBuyGift(id) {
     {
         const wanted = (state.detailGift && state.detailGift.id === arguments[0]) ? state.detailGift : null;
@@ -537,13 +584,12 @@ async function localBuyGift(id) {
     }
     if (state.buying) return;
     const gift = state.detailGift;
-    if (!gift || gift.id !== id || gift.own_listing) return;
+    if (!gift || gift.id !== id || gift.own_listing || !appSheet.open || appSheet.classList.contains('sheet-closing')) return;
     state.buying = true;
     const button = document.querySelector('#buy-gift');
-    if (button) {
-        button.disabled = true;
-        button.setAttribute('aria-busy', 'true');
-    }
+    setGiftPurchasePending(true, button);
+    let completed = false;
+    let waitingForReceipt = false;
     document.querySelector('#purchase-error')?.remove();
     const requestKey = 'crafter-purchase:' + state.me.user.id + ':' + id + (gift.resale ? ':' + gift.price : '');
     try {
@@ -553,13 +599,17 @@ async function localBuyGift(id) {
         if (portal && !thermos && (gift.price_unit !== 'GRAM' || !/^[a-f0-9-]{36}$/i.test(id))) {
             throw Error('Нужен действующий лот Portals с ценой в GRAM');
         }
-        const result = await api(testing ? 'market/test/buy' : gift.resale ? 'resale/buy' : state.me.demo ? 'local/buy' : (thermos ? 'thermos/buy' : 'portals/buy'),
+        const result = await submitGiftPurchase(testing ? 'market/test/buy' : gift.resale ? 'resale/buy' : state.me.demo ? 'local/buy' : (thermos ? 'thermos/buy' : 'portals/buy'),
             (portal && thermos) ? {gift_ids:[id],expected_total_ton:String(gift.price),request_id:paymentRequestId(requestKey)}
                 : (portal || testing) ? {gift_ids:[id],expected_total:String(gift.price),request_id:paymentRequestId(requestKey)}
                    : {id,expected_price:gift.price,request_id:paymentRequestId(requestKey)});
-        if (portal && result.status !== 'complete') throw Error('Покупка Portals требует проверки; не отправляйте её снова');
+        if (portal && result.status !== 'complete') {
+            waitingForReceipt = ['processing', 'review'].includes(result.status);
+            throw Error(waitingForReceipt ? 'Покупка в обработке. Статус можно проверить в истории операций.' : 'Не удалось подтвердить покупку');
+        }
         const bought = result.gift || result.gifts?.[0];
-        if (!bought) throw Error('Portals не подтвердил покупку подарка');
+        if (!bought) throw Error('Не получено подтверждение покупки подарка');
+        completed = true;
         removePurchasedMarketLots([id]);
         if (marketActivityVisible()) refreshMarketActivity();
         state.me.balance = result.balance;
@@ -568,30 +618,68 @@ async function localBuyGift(id) {
         updateBalance();
         if(typeof window.crafterSeasonBalanceRefresh==='function')
             window.crafterSeasonBalanceRefresh();
-        if (button?.isConnected) closeSheet();
-        toast(testing?'Подарок добавлен в инвентарь':portal?'Portals подтвердил покупку. NFT находится на партнёрском хранении.':'Подарок добавлен в инвентарь');
+        toast(portal && !thermos ? 'Portals подтвердил покупку. NFT находится на партнёрском хранении.' : 'Подарок добавлен в инвентарь');
     } catch (e) {
+        waitingForReceipt ||= Boolean(e.uncertain);
         if (button?.isConnected) purchaseError(e.message || 'Не удалось купить подарок');
         if (gift.resale && e.status === 409 && state.page === 'market') changedFilter();
     } finally {
         state.buying = false;
-        if (button) {
-            button.disabled = false;
-            button.removeAttribute('aria-busy');
+        setGiftPurchasePending(false, button);
+        if (waitingForReceipt && button) {
+            button.disabled = true;
+            const label = button.querySelector('span');
+            if (label) label.textContent = 'Ожидаем подтверждение';
+        }
+        if (completed) {
+            closeSheet();
+            if (gift.resale && state.page === 'market' && !state.gifts.length && !state.marketHasMore) go('market');
         }
     }
 }
 
 
+function showGiftWithdrawalReceipt(status, name, details) {
+    if (!status?.isConnected || !appSheet.open) return;
+    status.parentElement.replaceChildren(status);
+    status.className = 'withdrawal-receipt';
+    status.innerHTML = `
+        <svg class="withdrawal-receipt-art" viewBox="0 0 184 124" width="184" height="124" aria-hidden="true">
+            <circle class="withdrawal-receipt-halo" cx="92" cy="61" r="44"/>
+            <circle class="withdrawal-receipt-ring" cx="92" cy="61" r="44"/>
+            <path class="withdrawal-receipt-orbit" pathLength="1" d="M37 89c13 10 49 6 79-9s45-36 32-46"/>
+            <g class="withdrawal-receipt-plane">
+                <path d="m67 59 49-18-15 44-12-15-13 9 2-17z"/>
+                <path d="m78 62 38-21-27 29"/>
+            </g>
+            <path class="withdrawal-receipt-spark" d="M40 43v14m-7-7h14m96 51v10m-5-5h10"/>
+            <circle class="withdrawal-receipt-dot" cx="134" cy="27" r="2"/>
+            <g class="withdrawal-receipt-mark">
+                <circle cx="125" cy="85" r="14"/>
+                <path pathLength="1" d="m119 85 4 4 8-8"/>
+            </g>
+        </svg>
+        <h3>Заявка на вывод принята</h3>
+        <p class="withdrawal-receipt-name">${esc(name)}</p>
+        <details>
+            <summary>Подробности</summary>
+            <p>${esc(details)}</p>
+        </details>
+        <button class="primary" type="button">Готово</button>`;
+    const done = status.querySelector('button');
+    done.addEventListener('click', () => closeSheet());
+    done.focus({preventScroll: true});
+}
+
 async function requestGiftWithdrawal(id) {
     if (!state.detailGift || state.detailGift.id !== id) return;
     const gift=state.detailGift;
     const isPartner=gift.origin==='portals-partner';
-    const name=esc((gift.name||'NFT')+(gift.number?' #'+gift.number:''));
+    const name=(gift.name||'NFT')+(gift.number?' #'+gift.number:'');
     sheet('Вывод NFT',
         '<div class="crafter-withdraw-dialog">'+
-        '<p>Вывести <strong>'+name+'</strong> в Telegram?</p>'+
-        '<div class="crafter-withdraw-conditions"><span>Комиссия за вывод</span><strong>0,4 GRAM</strong></div>'+
+        '<p>Вывести <strong>'+esc(name)+'</strong> в Telegram?</p>'+
+        '<div class="crafter-withdraw-conditions"><span>Комиссия за вывод</span><strong>0,55 GRAM</strong></div>'+
         '<p class="crafter-withdraw-description">Сначала проверяется подтверждённое хранение NFT. Подарок передаётся автоматически; если автоматика недоступна, заявка перейдёт в ручную обработку.</p>'+
         '<button class="primary" type="button" id="crafter-withdraw-confirm">Отправить заявку</button>'+
         '<div class="crafter-withdraw-result" id="crafter-withdraw-result" role="status"></div>'+
@@ -606,12 +694,13 @@ async function requestGiftWithdrawal(id) {
             const result=await api(isPartner?'portals/withdraw':'gifts/withdraw',{gift_id:id,request_id});
             state.inventory=state.inventory.map(item=>item.id===id?{...item,status:'withdrawing'}:item);
             button.remove();
-            if(status) {
-                status.classList.add('is-success');
-                status.innerHTML='<strong>Заявка принята</strong><p>'+
-                    (result.mode==='manual'?'Передано на ручную обработку.':result.mode==='auto'?'Подарок передаётся автоматически, обычно это занимает до минуты.':'Передано на проверку Portals.')+
-                    ' Подарок зарезервирован до подтверждения вывода. Комиссия: 0,4 GRAM. Статус заявки виден в карточке подарка; если вывод не выполнится, подарок и комиссия вернутся, а причину вы увидите в истории и получите от бота.</p>';
-            }
+            const processing = result.mode === 'manual' ? 'Передано на ручную обработку.'
+                : result.mode === 'auto' ? 'Подарок передаётся автоматически, обычно это занимает до минуты.'
+                : 'Передано на проверку Portals.';
+            showGiftWithdrawalReceipt(status, name, processing +
+                ' Подарок зарезервирован до подтверждения вывода. Комиссия: 0,55 GRAM.' +
+                ' Статус заявки виден в карточке подарка. Если вывод не выполнится, подарок и комиссия вернутся,' +
+                ' а причину вы увидите в истории и получите от бота.');
             if(result.balance!==undefined&&state.me){
                 state.me.balance=result.balance;
                 updateBalance();

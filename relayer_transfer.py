@@ -2,10 +2,12 @@
 
 Used only by the automatic NFT withdrawal pipeline (auto_nft.py), which persists a
 "sending" stage BEFORE calling transfer() and never repeats a transfer whose outcome is
-unknown. Paid transfers (Stars) are never paid automatically: they raise NeedsPayment.
+unknown. Paid transfers are limited by the administrator's Stars cap.
 """
+import re
 import time
 
+from telethon import errors
 from telethon.errors import RPCError
 from telethon.tl import functions, types
 
@@ -20,6 +22,14 @@ class NotReady(Exception):
 
 class NeedsPayment(Exception):
     pass
+
+
+class InsufficientStars(Exception):
+    pass
+
+
+class PreparationUnavailable(Exception):
+    """A transient error before any transfer or payment request was made."""
 
 
 class GiftNotFound(Exception):
@@ -81,37 +91,74 @@ async def find_on_relayer(api_id, api_hash, session, slug=None, title=None, numb
     return await with_client(api_id, api_hash, session, run)
 
 
-async def transfer(api_id, api_hash, session, slug, to_user_id, to_username='', max_stars=0):
+async def resolve_recipient(client, user_id, *usernames):
+    """Use names to obtain an access hash only for the requested Telegram user ID."""
+    user_id = int(user_id)
+    names = dict.fromkeys(str(name or '').strip().lstrip('@').lower() for name in usernames)
+    for candidate in (user_id, *filter(None, names)):
+        try:
+            peer = await client.get_input_entity(candidate)
+        except (ValueError, errors.UsernameInvalidError, errors.UsernameNotOccupiedError):
+            continue
+        if isinstance(peer, types.InputPeerUser) and peer.user_id == user_id:
+            return peer
+    raise TransferRejected('recipient cannot be resolved')
+
+
+async def transfer(api_id, api_hash, session, slug, to_user_id, to_username='', max_stars=0, *,
+                   fallback_username=''):
+    submitted = False
+
     async def run(client):
+        nonlocal submitted
         entry = next((e for e in await saved_gifts(client) if match(e, slug=slug)), None)
         if entry is None or not getattr(entry, 'msg_id', None):
             raise GiftNotFound(slug)
         ready_at = getattr(entry, 'can_transfer_at', None)
-        if ready_at and int(ready_at) > time.time():
-            raise NotReady(ready_at)
+        if ready_at:
+            transfer_at = int(ready_at.timestamp()) if hasattr(ready_at, 'timestamp') else int(ready_at)
+            if transfer_at > time.time():
+                raise NotReady(transfer_at)
         price = int(getattr(entry, 'transfer_stars', 0) or 0)
         if price and (not max_stars or price > int(max_stars)):
             raise NeedsPayment(slug)             # Stars are spent only up to the limit the administrator has set (0 = never)
-        try:
-            try:
-                peer = await client.get_input_entity(int(to_user_id))
-            except ValueError:
-                if not to_username:
-                    raise
-                peer = await client.get_input_entity(to_username)
-        except (ValueError, RPCError) as error:
-            raise TransferRejected('recipient cannot be resolved') from error
+        peer = await resolve_recipient(client, to_user_id, to_username, fallback_username)
         try:
             stargift = types.InputSavedStarGiftUser(msg_id=int(entry.msg_id))
             if price:                            # a paid transfer: pay the invoice for it (within the limit)
                 invoice = types.InputInvoiceStarGiftTransfer(stargift=stargift, to_id=peer)
                 form = await client(functions.payments.GetPaymentFormRequest(invoice=invoice))
-                await client(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
+                submitted = True
+                result = await client(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
+                if not isinstance(result, types.payments.PaymentResult):
+                    raise TransferRejected('Telegram не подтвердил оплату перевода')
             else:
+                submitted = True
                 await client(functions.payments.TransferStarGiftRequest(stargift=stargift, to_id=peer))
         except RPCError as error:
-            if 'PAYMENT_REQUIRED' in str(error):
+            code = str(getattr(error, 'message', ''))
+            if code == 'BALANCE_TOO_LOW':
+                raise InsufficientStars(slug) from error
+            if code == 'PAYMENT_REQUIRED':
                 raise NeedsPayment(slug) from error
-            raise TransferRejected(type(error).__name__) from error
+            delay = re.fullmatch(r'(?:STARGIFT_TRANSFER_TOO_EARLY|SESSION_TOO_FRESH)_(\d+)', code)
+            if delay:
+                raise NotReady(time.time() + int(delay[1])) from error
+            if isinstance(error, errors.SessionTooFreshError) and error.seconds:
+                raise NotReady(time.time() + error.seconds) from error
+            if error.code == 420 or error.code >= 500:
+                raise
+            raise TransferRejected(code or type(error).__name__) from error
         return True
-    return await with_client(api_id, api_hash, session, run)
+    try:
+        return await with_client(api_id, api_hash, session, run)
+    except (OSError, errors.ServerError, errors.FloodWaitError) as error:
+        if submitted:
+            raise
+        raise PreparationUnavailable(type(error).__name__) from error
+    except RPCError as error:
+        if submitted:
+            raise
+        if error.code == 420 or error.code >= 500:
+            raise PreparationUnavailable(type(error).__name__) from error
+        raise TransferRejected(str(error.message) or type(error).__name__) from error

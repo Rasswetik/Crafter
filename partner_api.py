@@ -15,14 +15,14 @@ import re
 import string
 import threading
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from flask import Response, abort, g, jsonify, render_template, request
 
 KEY_PREFIX = 'CRT/'
 ALPHABET = string.ascii_letters + string.digits
 BASE = '/api/partner/v1'
-RATE_LIMIT, RATE_WINDOW = 30, 10.0
+RATE_LIMIT, RATE_WINDOW = 50, 10.0
 INLINE_WAIT = 20.0                       # seconds a purchase may take before the API answers 202 «processing"
 OP_ID = re.compile(r'^[A-Za-z0-9_-]{16,80}$')
 CRAFTER_LOT = re.compile(r'^crafter-[0-9a-f]{32}$')
@@ -113,7 +113,9 @@ def install_partner_api(app, db, auth, record, audit):
         response = jsonify({'ok': False, 'error': error.message, 'code': error.code})
         response.status_code = error.status
         if error.status == 429:
-            response.headers['Retry-After'] = '10'
+            response.headers['Retry-After'] = '2' if error.code == 'too_many_parallel' else '10'
+        elif error.status == 503:
+            response.headers['Retry-After'] = '5'
         return response
 
     # last_used / requests are statistics: they are collected in memory and written at most once every USAGE_FLUSH seconds (one commit instead of one per request)
@@ -167,10 +169,21 @@ def install_partner_api(app, db, auth, record, audit):
         g.user = g.partner
         return g.partner
 
+    # A key may run at most PARALLEL requests at once: the server has a few threads, and the players of Crafter must never wait behind a partner.
+    PARALLEL, PARALLEL_WAIT = 6, 3.0
+    slots, slots_lock = {}, threading.Lock()
+
     def partner(fn):
         def run(*args, **kwargs):
             authorize()
-            return fn(*args, **kwargs)
+            with slots_lock:
+                slot = slots.setdefault(g.partner['id'], threading.BoundedSemaphore(PARALLEL))
+            if not slot.acquire(timeout=PARALLEL_WAIT):
+                raise PartnerError(429, 'too_many_parallel', f'Не больше {PARALLEL} одновременных запросов на один ключ: дождитесь ответа на предыдущие')
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                slot.release()
         run.__name__ = fn.__name__
         return run
 
@@ -195,6 +208,23 @@ def install_partner_api(app, db, auth, record, audit):
             catalog_memo[1], catalog_memo[0] = pack_ctx()['public_catalog'](), now
         return catalog_memo[1]
 
+    def relayer_view():
+        """Can the relayer send gifts to Telegram right now? Information only: withdrawals are accepted either way and wait in the queue."""
+        readiness = app.extensions.get('crafter_relayer_readiness')
+        if not readiness:
+            return {'state': 'not_ready', 'ready': False, 'reason': 'not_connected', 'message': 'Релейер не подключён', 'withdrawals_to_telegram': False}
+        try:
+            return readiness()
+        except Exception:
+            return {'state': 'not_ready', 'ready': False, 'reason': 'unknown', 'message': 'Состояние релейера сейчас неизвестно', 'withdrawals_to_telegram': False}
+
+    @app.get(BASE + '/relayer')
+    @partner
+    def p_relayer():
+        response = jsonify({'ok': True, 'relayer': relayer_view()})
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
     # ---------------- reading ----------------
     @app.get(BASE + '/account')
     @partner
@@ -205,7 +235,7 @@ def install_partner_api(app, db, auth, record, audit):
         return jsonify({'ok': True, 'account': {'id': str(uid), 'name': g.partner['first_name'], 'username': g.partner['username']},
                         'balance': plain(balance), 'balance_nano': nano(balance), 'currency': 'GRAM',
                         'new_year_balls': int(wallet['balls']) if wallet else 0, 'rights': RIGHTS,
-                        'mode': 'work' if pack_ctx()['work_mode']() else 'test'})
+                        'mode': 'work' if pack_ctx()['work_mode']() else 'test', 'relayer': relayer_view()})
 
     def floor_gram(c):
         ctx = pack_ctx()
@@ -222,11 +252,22 @@ def install_partner_api(app, db, auth, record, audit):
     @app.get(BASE + '/collections')
     @partner
     def p_collections():
+        # floor = the price of the cheapest lot that can be bought now (the same lots as GET /lots). The statistics floor of the market is lower than any
+        # buyable lot (it counts other exchanges and old sales), so it is given only when no lot of the collection is known, marked floor_source=market_stats.
+        cheapest = {}
+        lots, _complete, _as_of = all_lots('all', g.partner['id'])
+        for lot in lots:
+            price = Decimal(lot['price'])
+            if lot.get('collection_id') and (lot['collection_id'] not in cheapest or price < cheapest[lot['collection_id']]):
+                cheapest[lot['collection_id']] = price
         out = []
         for c in public_catalog():
-            floor = floor_gram(c)
+            floor, source = cheapest.get(str(c['id'])), 'lots'
+            if floor is None:
+                floor, source = floor_gram(c), 'market_stats'
             out.append({'id': str(c['id']), 'name': c['name'], 'image': c.get('photo_url') or '',
-                        'floor': plain(floor) if floor else None, 'floor_nano': nano(floor) if floor else None})
+                        'floor': plain(floor) if floor else None, 'floor_nano': nano(floor) if floor else None,
+                        'floor_source': source if floor else None})
         return jsonify({'ok': True, 'collections': out, 'count': len(out)})
 
     def find_collection(raw):
@@ -236,6 +277,16 @@ def install_partner_api(app, db, auth, record, audit):
             if str(c['id']) == str(raw) or canon(c.get('name', '')) == canon(str(raw)):
                 return c
         raise PartnerError(404, 'collection_not_found', 'Такой коллекции нет. Список: GET /collections')
+
+    def live_model_floor(model):
+        """GRAM floor of a model as Thermos reports it (TON in nano), or None."""
+        try:
+            import thermos
+            value = Decimal(str(thermos.ton((model.get('stats') or {}).get('floor')) or '0'))
+            value = value * Decimal(str(pack_ctx()['gram_per_ton']()))
+        except Exception:
+            return None
+        return plain(value.quantize(Decimal('0.01'))) if value > 0 else None
 
     @app.get(BASE + '/models')
     @partner
@@ -252,6 +303,14 @@ def install_partner_api(app, db, auth, record, audit):
         if status == 200:
             backdrops = [{'name': b.get('name'), 'rarity': b.get('rarity')} for b in body.get('backdrops', [])]
             symbols = [{'name': b.get('name'), 'preview_url': b.get('image_url') or None} for b in body.get('symbols', [])]
+            # The bundled snapshot does not know the collections released after it: their models come from Thermos itself
+            known = {m['name'].lower() for m in models}
+            for m in body.get('models', []):
+                name = str(m.get('name') or '').replace('\xa0', ' ').strip()
+                if not name or name.lower() in known:
+                    continue
+                known.add(name.lower())
+                models.append({'name': name, 'preview_url': m.get('image_url') or None, 'floor': live_model_floor(m)})
         return jsonify({'ok': True, 'collection': {'id': str(collection['id']), 'name': collection['name']},
                         'models': models, 'backdrops': backdrops, 'symbols': symbols})
 
@@ -312,53 +371,216 @@ def install_partner_api(app, db, auth, record, audit):
                 pass
         rate = Decimal(str(ctx['gram_per_ton']()))
         out = []
+        gone = superseded(collection)
         for gift, price in (ctx['market_candidates'](collection, max_age) if max_age else (ctx.get('market_candidates_fresh') or ctx['market_candidates'])(collection)):
-            unit = gift.get('price_unit', 'GRAM')
-            if unit == 'TON':
-                price = (Decimal(str(price)) * rate).quantize(Decimal('0.01')) if (ctx['thermos_backend']() or ctx['test_mode']()) else None
-            elif unit != 'GRAM':
-                price = None
-            if price is None or gift.get('pack_item') or not gift.get('image'):
+            if gone(gift):
                 continue
-            # `market` is the connected market the lot is bought on (Thermos when the server runs through it); `marketplace` is the exchange behind it
-            underlying = str(gift.get('marketplace') or '').upper()
-            market = 'Thermos' if ctx['thermos_backend']() else (underlying.title() or 'Portals')
-            lot = lot_view(gift, price, 'm.' + str(collection['id']) + '.' + str(gift['id']), 'market', market)
-            lot['marketplace'] = underlying or market.upper()
-            lot['collection_id'] = str(collection['id'])
-            out.append(lot)
+            lot = market_lot(collection, gift, price, rate)
+            if lot:
+                out.append(lot)
         return out
+
+    def superseded(collection):
+        """The cached pages of a collection are merged, so a lot from an older page may already be sold. The newest page of the cheapest lots
+        (price asc, no filters) is the authority: a lot that is NOT on it but is not dearer than its dearest lot was bought or taken off the market."""
+        row = db().execute('SELECT payload,updated FROM cache WHERE key=?', ('public:market:upgrade:%s:0:100000000' % collection['id'],)).fetchone()
+        if not row or time.time() - int(row['updated']) > MARKET_AGE:
+            return lambda gift: False
+        try:
+            gifts = json.loads(row['payload']).get('gifts') or []
+            ids = {str(x.get('id')) for x in gifts}
+            prices = [Decimal(str(x.get('price'))) for x in gifts if x.get('price') is not None]
+        except (ValueError, InvalidOperation):
+            return lambda gift: False
+        ceiling = max(prices) if prices and len(gifts) >= MARKET_PAGE else None      # a short page holds every lot of the collection
+
+        def gone(gift):
+            if str(gift.get('id')) in ids:
+                return False
+            try:
+                return ceiling is None or Decimal(str(gift.get('price'))) <= ceiling
+            except InvalidOperation:
+                return True
+        return gone
+
+    def market_lot(collection, gift, price, rate):
+        ctx = pack_ctx()
+        unit = gift.get('price_unit', 'GRAM')
+        if unit == 'TON':
+            # from the exact market price, rounded UP to 0.01: the shown price is never below what the lot costs (7.0245 -> 7.03, not 7.02)
+            exact = Decimal(str(gift.get('price') if gift.get('price') is not None else price))
+            price = (exact * rate).quantize(Decimal('0.01'), rounding=ROUND_CEILING) if (ctx['thermos_backend']() or ctx['test_mode']()) else None
+        elif unit != 'GRAM':
+            price = None
+        if price is None or gift.get('pack_item') or not gift.get('image'):
+            return None
+        # `market` is the connected market the lot is bought on (Thermos when the server runs through it); `marketplace` is the exchange behind it
+        underlying = str(gift.get('marketplace') or '').upper()
+        market = 'Thermos' if ctx['thermos_backend']() else (underlying.title() or 'Portals')
+        lot = lot_view(gift, price, 'm.' + str(collection['id']) + '.' + str(gift['id']), 'market', market)
+        lot['marketplace'] = underlying or market.upper()
+        lot['collection_id'] = str(collection['id'])
+        return lot
+
+    # ---- one collection with filters and pages: asked from the market itself (20 lots per market page), not only the cached cheapest page ----
+    MARKET_PAGE, PAGE_FRESH, PAGE_STALE = 20, 60, 600
+    PAGE_QUICK, PAGE_WAIT = 180, 4.0                 # a page younger than PAGE_QUICK is answered at once (and refreshed in the background)
+    PAGE_GAP, page_slot, MARKET_AGE = 3.0, [0.0], 900   # MARKET_AGE: the cached cheapest pages used for lists; sold lots are dropped by superseded()
+    upstream, fetching, fetch_lock = threading.BoundedSemaphore(2), {}, threading.Lock()
+    SORTS = {'price_asc': 'price asc', 'price_desc': 'price desc', 'number_asc': 'external_collection_number asc', 'number_desc': 'external_collection_number desc'}
+
+    def trait_names(collection, kind, raw):
+        """Names from the request (comma separated, any case) in the spelling of the market: «black» -> «Black»."""
+        wanted = [x.strip() for x in str(raw or '').split(',') if x.strip()]
+        if not wanted:
+            return []
+        row = db().execute('SELECT payload FROM cache WHERE key=?', ('thermos:attributes:' + str(collection['id']),)).fetchone()
+        known = {}
+        try:
+            for item in (json.loads(row['payload']).get(kind) or []) if row else []:
+                if item.get('name'):
+                    known[str(item['name']).replace('\xa0', ' ').strip().lower()] = item['name']
+        except ValueError:
+            pass
+        return [known.get(x.lower(), x) for x in wanted]
+
+    def market_page(collection, filters, sort_by, offset):
+        """One page of the market (cached for a minute under public:market:…, so a lot from it can be bought by its lot_id)."""
+        params = {'collection_id': str(collection['id']), 'sort_by': sort_by, 'offset': str(offset)}
+        for key, names in filters.items():
+            if names:
+                params[key] = ','.join(names)
+        digest = hashlib.sha1(json.dumps(params, sort_keys=True).encode()).hexdigest()[:20]
+        key = 'public:market:partner:%s:%s' % (collection['id'], digest)
+        row = db().execute('SELECT payload,updated FROM cache WHERE key=?', (key,)).fetchone()
+        age = time.time() - int(row['updated']) if row else None
+        if row and age < PAGE_FRESH:
+            return json.loads(row['payload'])
+        # The market is asked in a background thread (one fetch per page, at most UPSTREAM at once: it allows ~2 requests a second).
+        # The answer never waits for it longer than PAGE_WAIT seconds: a page of the last minutes is given at once and refreshed behind the scenes.
+        import thermos
+        with fetch_lock:
+            event = fetching.get(key)
+            if event is None and not thermos.is_blocked() and time.time() >= page_slot[0]:
+                page_slot[0] = time.time() + PAGE_GAP
+                event = fetching[key] = threading.Event()
+                threading.Thread(target=fetch_page, args=(key, params, event), daemon=True, name='partner-page').start()
+        if row and (age < PAGE_QUICK or (event is None and age < MARKET_AGE)):
+            return json.loads(row['payload'])                  # the market budget is spent: the page of the last minutes
+        if event is None:
+            raise PartnerError(503, 'market_busy', 'Маркет сейчас перегружен запросами, повторите через 5–10 секунд')
+        event.wait(PAGE_WAIT)
+        again = db().execute('SELECT payload,updated FROM cache WHERE key=?', (key,)).fetchone()
+        if again and time.time() - int(again['updated']) < PAGE_STALE:
+            return json.loads(again['payload'])
+        raise PartnerError(503, 'market_unavailable', 'Маркет сейчас не отвечает, повторите запрос через 5–10 секунд')
+
+    def fetch_page(key, params, event):
+        try:
+            with app.app_context():
+                if not upstream.acquire(timeout=20):
+                    return
+                try:
+                    import thermos
+                    if thermos.is_blocked():
+                        return
+                    data = thermos.gifts(params, public_catalog())      # the public Portals API answers 403 now: Thermos only
+                finally:
+                    upstream.release()
+                with db():
+                    db().execute('INSERT INTO cache VALUES(?,?,?) ON CONFLICT (key) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',
+                                 (key, json.dumps(data), int(time.time())))
+        except Exception:
+            pass
+        finally:
+            with fetch_lock:
+                fetching.pop(key, None)
+            event.set()
+
+    def market_lots_paged(collection, filters, sort, start, count):
+        """Lots start..start+count of the market in the order `sort`, with the trait filters; and their total."""
+        sort_by = SORTS[sort]
+        pages, total = [], 0
+        first = start // MARKET_PAGE * MARKET_PAGE
+        offset = first
+        while offset < start + count:
+            data = market_page(collection, filters, sort_by, offset)
+            total = int(data.get('total') or 0)
+            pages.append((offset, data.get('gifts') or []))
+            if offset + MARKET_PAGE >= total:
+                break
+            offset += MARKET_PAGE
+        ctx = pack_ctx()
+        gone = superseded(collection)                       # a lot missing from the newest page of the cheapest lots was sold meanwhile
+        allowed = {str(gift['id']): (gift, price) for gift, price in ctx['market_candidates'](collection, MARKET_AGE) if not gone(gift)}   # sold, hidden and broken lots are dropped
+        rate = Decimal(str(ctx['gram_per_ton']()))
+        out = []
+        for page_offset, gifts in pages:
+            for index, item in enumerate(gifts):
+                if page_offset + index < start or page_offset + index >= start + count:
+                    continue
+                hit = allowed.get(str(item.get('id')))
+                lot = market_lot(collection, hit[0], hit[1], rate) if hit else None
+                if lot:
+                    out.append(lot)
+        return out, total
 
     # All collections in one request (the rate limit is per request, so a client must not need one request per collection).
     # The merged list is kept for 30 seconds per key; the market of a collection is fetched at most once a minute (ensure_listings caches it).
     # A call that runs out of its time budget answers with what is cached and complete=false: the next call continues where it stopped.
     # The market is never asked from this request (Thermos answers 429 when it is asked too often): a collection whose page is older than 90 seconds is put
     # into a queue, and ONE background worker refreshes the queue at a safe pace. The answer is made from the cached pages (not older than 5 minutes).
-    ALL_TTL, STALE_AFTER = 15.0, 90
-    all_cache = {}
+    ALL_TTL, STALE_AFTER = 30.0, 90
+    all_cache, all_lock, all_wanted, ALL_KEEP = {}, threading.Lock(), [time.time()], 120.0
     refresh_queue, refresh_lock = collections.OrderedDict(), threading.Lock()
 
     def queue_refresh(collection):
         with refresh_lock:
             refresh_queue.setdefault(str(collection['id']), collection)
 
+    # Thermos allows this whole server ~1.25 requests a second. The background refresh takes one request per REFRESH_GAP seconds (the collection whose page
+    # is the oldest first, the queued ones before it), the pages that partners filter one per PAGE_GAP; the rest is left to the players of Crafter.
+    REFRESH_GAP, REFRESH_EVERY = 2.0, 120
+
+    def oldest_collection():
+        ages = {row['key']: int(row['updated']) for row in db().execute("SELECT key,updated FROM cache WHERE key LIKE 'public:market:upgrade:%:0:100000000'").fetchall()}
+        best = min(public_catalog(), key=lambda c: ages.get('public:market:upgrade:%s:0:100000000' % c['id'], 0), default=None)
+        if best is None or time.time() - ages.get('public:market:upgrade:%s:0:100000000' % best['id'], 0) < REFRESH_EVERY:
+            return None
+        return best
+
     def refresher():
         time.sleep(15)
+        import thermos
         while True:
-            with refresh_lock:
-                item = refresh_queue.popitem(last=False)[1] if refresh_queue else None
-            if item is None:
-                time.sleep(3)
-                continue
             try:
+                if thermos.is_blocked():
+                    time.sleep(5)
+                    continue
+                with refresh_lock:
+                    item = refresh_queue.popitem(last=False)[1] if refresh_queue else None
                 with app.app_context():
-                    pack_ctx()['ensure_listings'](item, Decimal('0.01'), Decimal('100000000'))      # cached for a minute; a request limit only makes it fail fast
+                    if item is None and time.time() - all_wanted[0] < 300:     # only while partners read the market
+                        item = oldest_collection()
+                    if item is None:
+                        time.sleep(3)
+                        continue
+                    pack_ctx()['ensure_listings'](item, Decimal('0.01'), Decimal('100000000'))      # fresh pages (under a minute) are not asked again
             except Exception:
                 pass
-            time.sleep(0.1)
+            time.sleep(REFRESH_GAP)
 
     if not app.config.get('TESTING'):
         threading.Thread(target=refresher, daemon=True, name='partner-market-refresh').start()
+
+    def on_new_collection(collection):
+        """A new Thermos collection: the next GET /collections and GET /lots show it at once, its market page is fetched first."""
+        catalog_memo[1] = None
+        all_cache.clear()
+        with refresh_lock:
+            refresh_queue[str(collection['id'])] = collection
+            refresh_queue.move_to_end(str(collection['id']), last=False)
+    app.extensions.setdefault('crafter_new_collection_hooks', []).append(on_new_collection)
 
     def player_lots(uid):
         """The open lots of other players, read from the database on EVERY call (never cached): a lot that was bought, taken off the sale or re-priced
@@ -381,17 +603,80 @@ def install_partner_api(app, db, auth, record, audit):
         if source == 'crafter':
             return mine, True, time.time()
         key = ('market', 0)
+        all_wanted[0] = time.time()
         hit = all_cache.get(key)
-        if hit and time.time() - hit[0] < ALL_TTL:
-            return mine + hit[1], True, time.time()
-        ages = {row['key']: int(row['updated']) for row in db().execute("SELECT key,updated FROM cache WHERE key LIKE 'public:market:upgrade:%'").fetchall()}
+        if hit and time.time() - hit[0] < ALL_KEEP:
+            return mine + hit[1], True, hit[0]                  # rebuilt every ALL_TTL seconds by the background builder: a request never waits for it
+        with all_lock:                                         # first call after a start (or a long pause): built once, the others wait for it
+            hit = all_cache.get(key)
+            if not (hit and time.time() - hit[0] < ALL_KEEP):
+                rebuild_all(key)
+            return mine + all_cache[key][1], True, all_cache[key][0]
+
+    def all_builder():
+        time.sleep(3)
+        while True:
+            started = time.time()
+            if started - all_wanted[0] < 120:                  # only while partners read the list
+                try:
+                    with app.app_context(), all_lock:
+                        rebuild_all(('market', 0))
+                except Exception:
+                    app.logger.exception('Partner API: market list was not rebuilt')
+            time.sleep(max(3.0, ALL_TTL - (time.time() - started)))
+
+    if not app.config.get('TESTING'):
+        threading.Thread(target=all_builder, daemon=True, name='partner-all-lots').start()
+
+    def rebuild_all(key):
         out = []
         for collection in public_catalog():
-            if time.time() - ages.get('public:market:upgrade:%s:0:100000000' % collection['id'], 0) > STALE_AFTER:
-                queue_refresh(collection)
-            out += market_lots(collection, False, 300)
+            out += market_lots(collection, False, MARKET_AGE)
         all_cache[key] = (time.time(), out)
-        return mine + out, True, all_cache[key][0]
+        return out
+
+    def wanted_traits():
+        return {field: {x.strip().lower() for x in request.args.get(field, '').split(',') if x.strip()} for field in ('model', 'backdrop', 'symbol')}
+
+    def trait_match(lot):
+        return all(not names or str(lot.get(field) or '').replace('\xa0', ' ').strip().lower() in names for field, names in wanted_traits().items())
+
+    def sort_key(sort):
+        if sort.startswith('number'):
+            return lambda x: int(x['number']) if str(x.get('number') or '').isdigit() else 0
+        return lambda x: Decimal(x['price'])
+
+    def collection_lots(collection, source, sort, page, limit):
+        """Every lot of one collection page by page: the players' lots of Crafter first (all of them, sorted), then the market lots asked from the
+        market itself with the same filters and order. total is the real number of lots, has_more says whether the next page exists."""
+        start = (page - 1) * limit
+        mine = []
+        if source in ('all', 'crafter'):
+            mine = sorted((x for x in crafter_lots(collection, g.partner['id']) if trait_match(x)), key=sort_key(sort), reverse=sort.endswith('_desc'))
+        chunk, market_total, complete = mine[start:start + limit], 0, True
+        if source in ('all', 'market') and 'name' in collection and str(collection['id']).isdigit():
+            filters = {'filter_by_models': trait_names(collection, 'models', request.args.get('model')),
+                       'filter_by_backdrops': trait_names(collection, 'backdrops', request.args.get('backdrop')),
+                       'filter_by_symbols': trait_names(collection, 'symbols', request.args.get('symbol'))}
+            need = limit - len(chunk)
+            try:
+                got, market_total = market_lots_paged(collection, filters, sort, max(0, start - len(mine)), max(need, 1))
+            except PartnerError as error:
+                if error.status != 503:
+                    raise
+                # the market did not answer in time: the cached lots of the collection (the cheapest ones, checked against the newest page) instead of an error
+                cached = sorted((x for x in all_lots('market', g.partner['id'])[0] if x.get('collection_id') == str(collection['id']) and trait_match(x)),
+                                key=sort_key(sort), reverse=sort.endswith('_desc'))
+                begin = max(0, start - len(mine))
+                got, market_total, complete = cached[begin:begin + max(need, 1)], len(cached), False
+            chunk += got[:need] if need > 0 else []
+        total = len(mine) + market_total
+        reply = {'ok': True, 'collection': {'id': str(collection['id']), 'name': collection['name']}, 'page': page, 'limit': limit,
+                 'total': total, 'has_more': start + limit < total, 'as_of': int(time.time()), 'sort': sort, 'complete': complete,
+                 'filters': {k: sorted(v) for k, v in wanted_traits().items() if v}, 'lots': chunk}
+        if not complete:
+            reply['note'] = 'Маркет не ответил вовремя: показаны лоты из кэша (самые дешёвые). Повторите запрос через 10–20 секунд для полной выдачи'
+        return reply
 
     @app.get(BASE + '/lots')
     @partner
@@ -411,6 +696,15 @@ def install_partner_api(app, db, auth, record, audit):
                 if not own or source == 'market':
                     raise
                 collection = {'id': str(own[0][3].get('collection_id') or own[0][0]), 'name': own[0][3].get('name') or raw_collection}
+        sort = request.args.get('sort', 'price_asc').strip() or 'price_asc'
+        if sort not in SORTS:
+            raise PartnerError(400, 'bad_request', 'sort: price_asc, price_desc, number_asc или number_desc')
+        try:
+            page, limit = max(1, int(request.args.get('page', 1))), min(50 if collection else 500, max(1, int(request.args.get('limit', 20))))
+        except ValueError:
+            raise PartnerError(400, 'bad_request', 'page и limit — целые числа')
+        if collection is not None and request.args.get('market', '').strip().lower() in ('', 'thermos') and not request.args.get('number', '').strip():
+            return jsonify(collection_lots(collection, source, sort, page, limit))
         lots, complete = [], True
         if collection is None:
             lots, complete, as_of = all_lots(source, g.partner['id'])
@@ -419,23 +713,18 @@ def install_partner_api(app, db, auth, record, audit):
             if source in ('all', 'crafter'):
                 lots += crafter_lots(collection, g.partner['id'])
             if source in ('all', 'market'):
-                lots += market_lots(collection)
+                queue_refresh(collection)                          # the market is refreshed in the background, the answer never waits for it
+                lots += market_lots(collection, False, 180)
         wanted = request.args.get('market', '').strip().lower()
         if wanted == 'thermos':                                    # «Thermos» is the backend of the connected market, not a name on the lot
             lots = [x for x in lots if x['source'] == 'market'] if pack_ctx()['thermos_backend']() else []
         elif wanted:
             lots = [x for x in lots if wanted in (str(x['market']).lower(), str(x.get('marketplace', '')).lower())]
-        model = request.args.get('model', '').strip().lower()
-        if model:
-            lots = [x for x in lots if x['model'].lower() == model]
+        lots = [x for x in lots if trait_match(x)]
         number = request.args.get('number', '').strip()
         if number:
             lots = [x for x in lots if str(x['number']) == number]
-        lots.sort(key=lambda x: Decimal(x['price']), reverse=request.args.get('sort') == 'price_desc')
-        try:
-            page, limit = max(1, int(request.args.get('page', 1))), min(50 if collection else 500, max(1, int(request.args.get('limit', 20))))
-        except ValueError:
-            raise PartnerError(400, 'bad_request', 'page и limit — целые числа')
+        lots.sort(key=sort_key(sort), reverse=sort.endswith('_desc'))
         chunk = lots[(page - 1) * limit:page * limit]
         reply = {'ok': True, 'collection': {'id': str(collection['id']), 'name': collection['name']} if collection else None, 'page': page, 'limit': limit,
                  'total': len(lots), 'has_more': page * limit < len(lots), 'as_of': as_of, 'lots': chunk}
@@ -674,7 +963,7 @@ def install_partner_api(app, db, auth, record, audit):
         if not match:
             raise PartnerError(400, 'bad_request', 'Неверный lot_id: берите его из GET /lots')
         collection = find_collection(match.group(1))
-        found = next((x for x in market_lots(collection, False, 300) if x['lot_id'] == lot_id), None)   # the same pages as the catalogue showed; the purchase re-checks the lot on the market itself
+        found = next((x for x in market_lots(collection, False, MARKET_AGE) if x['lot_id'] == lot_id), None)   # the same pages as the catalogue showed; the purchase re-checks the lot on the market itself
         if not found:
             raise PartnerError(404, 'lot_not_found', 'Лот уже продан или снят с продажи')
         return 'market', Decimal(found['price']), collection, match.group(2)
@@ -906,8 +1195,14 @@ def install_partner_api(app, db, auth, record, audit):
         status, reply = internal('POST', '/api/gifts/withdraw', sent)
         if status != 200:
             relay_error(status, reply)
-        return {'gift_id': gift['gift_id'], 'withdrawal_id': reply.get('id'), 'status': reply.get('status', 'queued'), 'fee': plain(reply.get('fee_gram', '0')), 'to': to,
-                'note': ('Подарок отправит релейер Crafter получателю в Telegram. Статус: GET /withdrawals' if to else 'Подарок отправит релейер Crafter вам в Telegram. Статус: GET /withdrawals')}
+        relayer = relayer_view()
+        result = {'gift_id': gift['gift_id'], 'withdrawal_id': reply.get('id'), 'status': reply.get('status', 'queued'), 'fee': plain(reply.get('fee_gram', '0')), 'to': to,
+                  'note': ('Подарок отправит релейер Crafter получателю в Telegram. Статус: GET /withdrawals' if to else 'Подарок отправит релейер Crafter вам в Telegram. Статус: GET /withdrawals'),
+                  'relayer': relayer}
+        if not relayer.get('ready'):
+            result['warning'] = ('Релейер сейчас не готов (' + str(relayer.get('reason')) + '): ' + str(relayer.get('message') or '') +
+                                 '. Заявка принята как обычно, но вывод в Telegram может задержаться или не пройти; итог — GET /withdrawals')
+        return result
 
     @app.get(BASE + '/withdrawals')
     @partner

@@ -1,0 +1,39 @@
+.purchase-state {
+    display: inline-flex;
+    align-items: center;
+    justify-self: end;
+    gap: .35rem;
+    padding: .3rem .5rem;
+    border-radius: 999px;
+    color: #aedbff;
+    background: #327db234;
+    font-size: .73rem;
+    font-weight: 650;
+    white-space: nowrap;
+}
+
+.purchase-state::before {
+    content: '';
+    width: .62rem;
+    height: .62rem;
+    box-sizing: border-box;
+    flex: none;
+    border: 1.5px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: purchase-state-spin .85s linear infinite;
+}
+
+.purchase-state[data-state='review'] { color: #ffda96; background: #aa7c2d33; }
+.purchase-state[data-state='review']::before {
+    width: .38rem;
+    height: .38rem;
+    border: 0;
+    background: currentColor;
+    animation: none;
+}
+
+.wallet-purchase-reserve { display: grid; justify-items: end; gap: .28rem; text-align: right; }
+.purchase-history-row .transfer-art svg { width: 52%; height: 52%; margin: 24%; }
+@keyframes purchase-state-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .purchase-state::before { animation: none; } }

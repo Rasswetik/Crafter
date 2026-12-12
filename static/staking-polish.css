@@ -249,6 +249,8 @@ html[data-crafter-theme="light"] #nav .games-entry {background:#fff;color:#41475
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  align-content: start;        /* the rows keep their own height and stay at the top: one gift no longer stretches over the whole list */
+  grid-auto-rows: max-content;
 }
 #sheet.staking-picker-sheet .staking-picker-bottom {
   flex: none;

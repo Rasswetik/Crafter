@@ -15,7 +15,7 @@
 <header class="head">
   <a class="logo" href="{{ site }}"><i></i>Crafter</a>
   <div class="meta"><small>BoostUp / пополнение</small><a href="/partner-api">Общий API Crafter ↗</a></div>
-  <details class="menu"><summary aria-label="Меню"><span></span><span></span><span></span></summary><div class="menu-box"><a href="#flow">Как это работает</a><a href="#keys">Два ключа</a><a href="#start">Что настроить</a><a href="#webhook">Webhook</a><a href="#sign">Проверка подписи</a><a href="#api">API пополнения</a><a href="#inventory">Работа с подарком</a><a href="#statuses">Статусы</a><a href="#player">Что видит игрок</a><a href="#errors">Ошибки и повторы</a><a href="#test">Проверка</a><a href="#checklist">Перед запуском</a></div></details>
+  <details class="menu"><summary aria-label="Меню"><span></span><span></span><span></span></summary><div class="menu-box"><a href="#flow">Как это работает</a><a href="#keys">Два ключа</a><a href="#start">Что настроить</a><a href="#webhook">Webhook</a><a href="#relayer">Состояние релейера</a><a href="#collections">Новые коллекции</a><a href="#sign">Проверка подписи</a><a href="#api">API пополнения</a><a href="#inventory">Работа с подарком</a><a href="#statuses">Статусы</a><a href="#player">Что видит игрок</a><a href="#errors">Ошибки и повторы</a><a href="#test">Проверка</a><a href="#checklist">Перед запуском</a></div></details>
 </header>
 
 <div class="cols">
@@ -104,6 +104,39 @@
   </ul>
 </section>
 
+<section id="relayer">
+  <h2><span>04·2</span>Состояние релейера: готов / не готов</h2>
+  <p>Вывод подарков с маркета в Telegram (<code>POST /withdraw</code> Partner API) делает релейер Crafter. Telegram разрешает сессии передавать подарки, только когда ей больше 7 дней. Поэтому у релейера два состояния:</p>
+  <table>
+    <tr><th>state</th><th>Что значит</th></tr>
+    <tr><td><code>ready</code></td><td>Сессия релейера действительна и старше 7 дней: подарки выводятся в Telegram.</td></tr>
+    <tr><td><code>not_ready</code></td><td>Вывести подарок с маркета в Telegram сейчас нельзя. Предупредите игроков. Остальное работает как обычно: пополнения, покупки, передачи внутри Crafter.</td></tr>
+  </table>
+  <p>Причина в поле <code>reason</code>: <code>not_connected</code> (релейер не подключён), <code>session_invalid</code> (сессия недействительна, нужен повторный вход), <code>session_age_unknown</code> (возраст сессии ещё проверяется, обычно до минуты), <code>session_too_new</code> (сессия моложе 7 дней; когда станет готов — в <code>ready_at</code>, unix-время, и <code>ready_in_seconds</code>).</p>
+  <h3>Запрос</h3>
+<pre>GET {{ partner_base }}/relayer
+Authorization: Bearer CRT/…
+
+{"ok": true, "relayer": {
+  "state": "not_ready", "ready": false, "reason": "session_too_new",
+  "message": "Сессия релейера моложе 7 дней: Telegram пока не даёт ей передавать подарки",
+  "withdrawals_to_telegram": false, "session_created": 1795881500, "session_age_days": 2.4,
+  "ready_at": 1796486300, "ready_in_seconds": 518400, "checked": 1795888000, "username": "crafter_relayer"}}</pre>
+  <p>Тот же объект приходит в поле <code>relayer</code> ответа <code>GET /account</code> и <code>POST /withdraw</code>. Если релейер не готов, в ответе <code>POST /withdraw</code> есть <code>warning</code>. Заявка всё равно принимается: состояние ничего не блокирует, это только информация.</p>
+  <h3>Webhook <code>relayer.status</code></h3>
+  <p>При каждой смене состояния (<code>ready</code> ↔ <code>not_ready</code>) Crafter присылает на тот же адрес webhook с заголовком <code>X-Crafter-Event: relayer.status</code>. Он подписан так же, как <code>deposit.delivered</code> (раздел 05). Ответьте <code>2xx</code>. Crafter делает до 3 попыток; текущее состояние всегда можно узнать через <code>GET /relayer</code>.</p>
+<pre>{"event": "relayer.status", "sent": 1795888000, "relayer": { …как в GET /relayer… }}</pre>
+</section>
+
+<section id="collections">
+  <h2>Новые коллекции</h2>
+  <p>Каталог коллекций живой. Crafter проверяет маркет каждые несколько минут, и новая коллекция (например, <b>Hoarse Horse</b>) сама появляется в <code>GET /collections</code>, <code>GET /models</code> и <code>GET /lots</code>, обычно в течение 3 минут после выхода. Ничего настраивать не нужно. Не держите у себя список коллекций и моделей дольше нескольких минут: перечитывайте <code>GET /collections</code> или обновляйте его по webhook.</p>
+  <h3>Webhook <code>collection.added</code></h3>
+  <p>Когда появляется новая коллекция, Crafter присылает на адрес webhook событие с заголовком <code>X-Crafter-Event: collection.added</code>. Подпись такая же, как у <code>deposit.delivered</code>. Ответьте <code>2xx</code>; Crafter делает до 3 попыток. <code>floor</code> указан в GRAM.</p>
+<pre>{"event": "collection.added", "sent": 1795888000,
+ "collection": {"id": "5956308547863052791", "name": "Hoarse Horse", "image": "https://…", "floor": "169.99"}}</pre>
+</section>
+
 <section id="sign">
   <h2><span>05</span>Проверка подписи</h2>
 <pre><span class="c"># Python (Flask)</span>
@@ -150,7 +183,7 @@ function verify(raw, headers) {
   <table>
     <tr><th>Задача</th><th>Запрос</th></tr>
     <tr><td>Найти подарок</td><td><code>GET /inventory</code> или <code>GET /gifts/{gift_id}</code>, где <code>gift_id</code> из webhook</td></tr>
-    <tr><td>Вывести в Telegram</td><td><code>POST /withdraw</code> (комиссия вывода 0,4 GRAM с баланса аккаунта)</td></tr>
+    <tr><td>Вывести в Telegram</td><td><code>POST /withdraw</code> (комиссия вывода 0,55 GRAM с баланса аккаунта)</td></tr>
     <tr><td>Передать игроку Crafter</td><td><code>POST /transfer</code>, в том числе с <code>"pay_withdraw_fee": true</code></td></tr>
     <tr><td>Выставить на продажу</td><td><code>POST /sell</code></td></tr>
   </table>
@@ -228,7 +261,7 @@ function verify(raw, headers) {
 </footer>
 </main>
 <aside class="toc"><small>Содержание</small>
-<a href="#flow">Как это работает</a><a href="#keys">Два ключа</a><a href="#start">Что настроить</a><a href="#webhook">Webhook</a><a href="#sign">Проверка подписи</a><a href="#api">API пополнения</a><a href="#inventory">Работа с подарком</a><a href="#statuses">Статусы</a><a href="#player">Что видит игрок</a><a href="#errors">Ошибки и повторы</a><a href="#test">Проверка</a><a href="#checklist">Перед запуском</a></aside>
+<a href="#flow">Как это работает</a><a href="#keys">Два ключа</a><a href="#start">Что настроить</a><a href="#webhook">Webhook</a><a href="#relayer">Состояние релейера</a><a href="#collections">Новые коллекции</a><a href="#sign">Проверка подписи</a><a href="#api">API пополнения</a><a href="#inventory">Работа с подарком</a><a href="#statuses">Статусы</a><a href="#player">Что видит игрок</a><a href="#errors">Ошибки и повторы</a><a href="#test">Проверка</a><a href="#checklist">Перед запуском</a></aside>
 </div>
 </div>
 <script>document.querySelectorAll(".menu-box a").forEach(function(a){a.addEventListener("click",function(){document.querySelector(".menu").removeAttribute("open")})});document.addEventListener("click",function(e){var m=document.querySelector(".menu");if(m&&!m.contains(e.target))m.removeAttribute("open")});</script>

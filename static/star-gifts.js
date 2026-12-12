@@ -133,9 +133,10 @@
             try {
                 const done = await api('star-gifts/withdraw', { gift_id: gift.id });
                 state.inventory = (state.inventory || []).map(item => item.id === gift.id ? { ...item, status: 'withdrawing' } : item);
-                result.className = 'crafter-withdraw-result is-success';
-                result.innerHTML = '<strong>Заявка принята</strong><p>' + (done.auto ? 'Подарок будет отправлен в Telegram в ближайшую минуту.' : 'Подарок будет отправлен после обработки заявки.') + '</p>';
-                finish();
+                showGiftWithdrawalReceipt(result, gift.name, done.auto
+                    ? 'Подарок будет отправлен в Telegram в ближайшую минуту.'
+                    : 'Подарок будет отправлен после обработки заявки.');
+                if (state.page === 'gifts') renderGifts();
             } catch (error) {
                 result.className = 'crafter-withdraw-result is-error';
                 result.textContent = error.message || 'Не удалось отправить заявку';

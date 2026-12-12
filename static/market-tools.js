@@ -165,6 +165,7 @@ function changeBulkSelection(count) {
 }
 
 function removePurchasedMarketLots(ids) {
+    marketPurchaseRevision++;
     const removed = new Set(ids);
     const collectible = gift => !gift?.resale && gift?.number && gift.name.toLowerCase() + ':' + gift.number;
     const serials = new Set(ids.map(id => collectible(state.gifts.find(gift => gift.id === id) || state.cart.get(id))).filter(Boolean));
@@ -183,7 +184,7 @@ function removePurchasedMarketLots(ids) {
     }
     if (bulkSelection?.ready) bulkSelection.max = Math.min(BULK_LIMIT, marketBulkCandidates().length);
     saveCart();
-    if (state.page === 'market') filterGrid();
+    if (state.page === 'market') filterGrid(true);
     paintBulkControls();
 }
 

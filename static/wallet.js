@@ -5,28 +5,9 @@ let walletView = 0;
 let walletBalanceRequest = 0;
 let walletHistoryRequest = 0;
 let walletHistoryItems = [];
+let walletPendingPurchases = [];
 let walletHistoryCursor;
 const walletHistoryFiltersState = {};
-const walletGroups = {
-    balance: {label:'Баланс', kinds:['deposit','withdraw_funds','balance_adjustment','stake_claim','event_award_paid','arena_stake','arena_refund','arena_result','arena_bot_fund']},
-    gifts: {label:'Подарки', kinds:['buy','sale','sell','listing_price','unlist','withdraw','transfer','craft','gift_granted','gift_received','gift_withdraw_requested','gift_withdraw_failed','star_gift_sold','star_gift_withdraw_requested','star_gift_withdraw','star_gift_withdraw_failed']},
-    offers: {label:'Офферы', kinds:['offer_received','offer_created','offer_cancelled','offer_withdrawn','offer_accepted']},
-    auctions: {label:'Аукционы', kinds:['auction_created','auction_bid','auction_outbid','auction_cancelled','auction_unsold']},
-};
-const walletEventNames = {
-    deposit:'Пополнение', withdraw_funds:'Вывод', balance_adjustment:'Корректировка баланса', stake_claim:'Награда стейкинга', event_award_paid:'Покупка приза лидерборда',
-    arena_stake:'Ставка Arena', arena_refund:'Возврат ставки Arena', arena_result:'Результат Arena', arena_bot_fund:'Пополнение банка бота Arena',
-    buy:'Покупка подарка', sale:'Продажа подарка', sell:'Выставление на продажу', listing_price:'Изменение цены',
-    unlist:'Снятие с продажи', withdraw:'Вывод подарка', gift_withdraw_requested:'Заявка на вывод NFT',
-    gift_withdraw_failed:'Вывод NFT не выполнен', star_gift_sold:'Продажа подарка Telegram', star_gift_withdraw_requested:'Заявка на вывод подарка Telegram', star_gift_withdraw:'Подарок Telegram отправлен', star_gift_withdraw_failed:'Вывод подарка Telegram не выполнен', transfer:'Отправка подарка',
-    gift_granted:'Получен подарок', gift_received:'Подарок получен', craft:'Крафт', offer_received:'Получен оффер',
-    offer_created:'Оффер создан', offer_cancelled:'Оффер отменён', offer_withdrawn:'Оффер отозван', offer_accepted:'Оффер принят',
-    auction_created:'Аукцион создан', auction_bid:'Ставка на аукционе', auction_outbid:'Вашу ставку перебили', auction_cancelled:'Аукцион снят', auction_unsold:'Аукцион без ставок',
-};
-const walletStatuses = {
-    pending:'Ожидает подтверждения', confirmed:'Подтверждено', queued:'В очереди', processing:'Обрабатывается',
-    cancelled:'Отменено',
-};
 const walletPages = ['wallet', 'deposit', 'withdraw'];
 
 function loadTonUI() {
@@ -98,7 +79,21 @@ async function walletSDK() {
             if (!info.manifest_url) throw Error('Подключение кошелька доступно в Crafter');
             await verifyTonManifest(info.manifest_url);
             const lib = await loadTonUI();
-            const ui = new lib.TonConnectUI({manifestUrl:info.manifest_url, uiPreferences:{theme:'DARK'}});
+            const ui = new lib.TonConnectUI({
+                manifestUrl:info.manifest_url,
+                language:'ru',
+                actionsConfiguration:{twaReturnUrl:'https://t.me/crafter_app'},
+                uiPreferences:{
+                    theme:'DARK',
+                    borderRadius:'m',
+                    colorsSet:{DARK:{
+                        accent:'#2b9be0',
+                        connectButton:{background:'#1b7fc4', foreground:'#ffffff'},
+                        background:{primary:'#0b1a2b', secondary:'#12263c', segment:'#0f2135', tint:'#17324d', qr:'#ffffff'},
+                        text:{primary:'#ffffff', secondary:'#8fb0cc'}
+                    }}
+                }
+            });
             await ui.connectionRestored;
             tonUI = ui;
             let previous = walletAccount(ui);
@@ -306,7 +301,7 @@ async function renderWallet() {
         </section></div>
         <div class="wallet-history-filters">
             <button class="circle" aria-label="Сбросить фильтры" onclick="resetWalletHistoryFilters()">${icon('filter')}</button>
-            ${Object.entries(walletGroups).map(([key, group]) => `<button data-wallet-filter="${key}" onclick="walletHistoryFilters('${key}')">${group.label}${icon('chevron')}</button>`).join('')}
+            ${Object.entries(operationGroups).map(([key, group]) => `<button data-wallet-filter="${key}" onclick="walletHistoryFilters('${key}')">${group.label}${icon('chevron')}</button>`).join('')}
         </div>
         <div class="wallet-history-title"><h2>История</h2></div>
         <div id="wallet-history" aria-live="polite"></div>`;
@@ -316,11 +311,11 @@ async function renderWallet() {
 }
 
 function walletHistoryFilters(groupKey) {
-    const group = walletGroups[groupKey];
+    const group = operationGroups[groupKey];
     const selected = walletHistoryFiltersState[groupKey] || [];
     sheet(group.label, `
-        <div class="wallet-filter-options">${group.kinds.map(kind =>
-            `<label><input type="checkbox" value="${kind}" ${selected.includes(kind)?'checked':''}>${walletEventNames[kind]}</label>`
+        <div class="wallet-filter-options">${Object.keys(group.kinds).map(kind =>
+            `<label><input type="checkbox" value="${kind}" ${selected.includes(kind)?'checked':''}>${operationNames[kind]}</label>`
         ).join('')}</div>
         <div class="wallet-filter-actions">
             <button class="secondary" onclick="applyWalletHistoryFilters('${groupKey}', true)">Сбросить</button>
@@ -337,7 +332,7 @@ function applyWalletHistoryFilters(group, reset = false) {
 }
 
 function resetWalletHistoryFilters() {
-    Object.keys(walletGroups).forEach(group => { delete walletHistoryFiltersState[group]; });
+    Object.keys(operationGroups).forEach(group => { delete walletHistoryFiltersState[group]; });
     loadWalletHistory();
 }
 
@@ -353,6 +348,7 @@ async function loadWalletHistory(append = false) {
         list.querySelector('.wallet-history-more').disabled = true;
     } else {
         walletHistoryItems = [];
+        walletPendingPurchases = [];
         walletHistoryCursor = null;
         list.innerHTML = crafterLoading('wallet');
         document.querySelectorAll('[data-wallet-filter]').forEach(button => {
@@ -362,6 +358,7 @@ async function loadWalletHistory(append = false) {
     try {
         const data = await api('wallet/history?' + params);
         if (request !== walletHistoryRequest || !list.isConnected) return;
+        if (!append) walletPendingPurchases = data.pending_purchases || [];
         walletHistoryItems.push(...data.items);
         walletHistoryCursor = data.next_cursor;
         renderWalletHistory(list);
@@ -376,61 +373,10 @@ async function loadWalletHistory(append = false) {
     }
 }
 
-function walletHistoryRow(item) {
-    const {kind, data, status} = item;
-    const gift = data.gift || data.gifts?.[0] || (kind === 'buy' ? data : null);
-    // Sales credit net proceeds, purchases debit the actual paid price.
-    // For listing and offer creation there is no additional wallet credit.
-    const amount = Number(kind === 'buy' ? -(data.price ?? gift?.price) :
-        kind === 'sale' ? data.proceeds :
-        kind === 'withdraw_funds' ? -data.gram :
-        kind === 'offer_cancelled' ? data.amount :
-        kind === 'offer_created' || kind === 'auction_bid' ? -(data.amount || 0) :
-        kind === 'auction_outbid' ? data.amount : data.gram);
-    const showAmount = Number.isFinite(amount) && amount !== 0;
-    const cancelled = kind === 'withdraw_funds' && status === 'cancelled';
-    const sender = data.sender;
-    const recipient = data.recipient;
-    const person = who => who?.username ? '@' + who.username :
-        who?.name || (who ? 'Telegram user' : 'Anonymous');
-    const title = kind === 'gift_received' ? 'Receive from ' + person(sender) :
-        kind === 'transfer' ? 'Sent to ' + person(recipient) :
-        gift?.name || walletEventNames[kind] || 'Операция';
-    const time = new Date(item.created * 1000).toLocaleTimeString('ru-RU', {hour:'2-digit', minute:'2-digit'});
-    const activity = kind === 'craft' && data.mode === 'lucky' ? 'Lucky Craft' : walletEventNames[kind];
-    const details = [
-        gift && activity,
-        kind === 'sale' && data.price != null && 'Продано за ' + money(data.price) + ' GRAM',
-        kind === 'sale' && data.proceeds != null && 'После комиссии: ' + money(data.proceeds) + ' GRAM',
-        data.gifts?.length > 1 && `${data.gifts.length} шт.`,
-        kind === 'craft' && (data.success ? 'Успешно' : 'Не удалось'),
-        kind === 'arena_result' && (data.success ? 'Победа' : 'Раунд завершён'),
-        kind === 'arena_result' && Number(data.fee_gram) > 0 && 'Комиссия ' + money(data.fee_gram) + ' GRAM',
-        ['gift_withdraw_failed', 'star_gift_withdraw_failed'].includes(kind) && (data.reason ? 'Причина: ' + data.reason : 'Подарок возвращён в инвентарь'),
-        walletStatuses[status], time].filter(Boolean).join(' · ');
-    const balanceDetail = data.balance_after != null ? 'Баланс: ' + money(data.balance_after) + ' GRAM' : '';
-    return `<div class="wallet-history-row">
-        <span class="wallet-history-icon">${gift ? `<img ${giftPicture(gift)} alt="" loading="lazy">` :
-            icon(kind === 'deposit' ? 'walletDown' : kind === 'withdraw_funds' ? 'walletUp' : kind === 'craft' ? 'craft' : 'gift')}</span>
-        <div class="wallet-history-description"><b>${esc(title)}</b><small>${esc(details)}</small>
-            ${kind === 'deposit' && status === 'pending' ? `<button class="wallet-check-deposit" onclick="checkDeposit(${arg(item.id)}, this)">Проверить перевод</button>` : ''}
-            ${balanceDetail ? `<small class="wallet-history-balance">${esc(balanceDetail)}</small>` : ''}
-            ${kind === 'withdraw_funds' && status === 'queued' ? `<button class="wallet-cancel-withdraw" onclick="cancelQueuedWithdrawal(${arg(item.id)}, this)">Отменить заявку</button>` : ''}
-        </div>
-        ${showAmount ? `<strong class="${cancelled ? 'wallet-cancelled-amount' : status === 'pending' ? 'pending' : amount > 0 ? 'positive' : 'negative'}">${cancelled ? '' : status === 'pending' ? '' : amount > 0 ? '+' : '−'}${money(Math.abs(amount))} GRAM</strong>` : ''}
-    </div>`;
-}
-
 function renderWalletHistory(list) {
-    const days = new Map();
-    for (const item of walletHistoryItems) {
-        const day = new Date(item.created * 1000).toLocaleDateString('ru-RU', {day:'numeric', month:'long', year:'numeric'});
-        if (!days.has(day)) days.set(day, []);
-        days.get(day).push(item);
-    }
-    list.innerHTML = days.size ? [...days].map(([day, items]) =>
-        `<section class="wallet-history-day"><h3>${esc(day)}</h3>${items.map(walletHistoryRow).join('')}</section>`
-    ).join('') : '<div class="inventory-empty"><h2>История пуста</h2></div>';
+    operationFeed(list, [...walletHistoryItems, ...walletPendingPurchases].sort((a, b) => b.created - a.created));
+    if (walletPendingPurchases.length) list.insertAdjacentHTML('beforeend',
+        '<button class="secondary wallet-history-refresh" onclick="loadWalletHistory()">Обновить статусы</button>');
     if (walletHistoryCursor) list.insertAdjacentHTML('beforeend',
         '<button class="secondary wallet-history-more" onclick="loadWalletHistory(true)">Показать ещё</button>');
 }
@@ -576,7 +522,7 @@ async function checkDeposit(id, button, poll = false) {
                 await refreshMe();
                 if (state.page === 'wallet') await renderWallet();
                 toast('Пополнение подтверждено');
-                return;
+                return true;
             }
         }
         if (!poll) toast('Перевод ещё не подтверждён');
@@ -599,6 +545,7 @@ async function cancelQueuedWithdrawal(id, button) {
         await refreshMe();
         if (state.page === 'wallet') await renderWallet();
         toast('Заявка отменена. GRAM возвращены на баланс Crafter.');
+        return true;
     } catch (error) {
         walletError(error);
     } finally {

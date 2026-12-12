@@ -16,7 +16,7 @@
 | Что получает игрок | Настоящий подарок в Telegram. | Подарок в приложении Crafter (в «Мои подарки»). |
 | Запрос | `POST /withdraw` | `POST /transfer` |
 | Нужен ли игроку Crafter | Нет. Но если его нет в Crafter, укажите `username`. | Да: игрок хотя бы раз открыл Crafter и у него есть @username. |
-| Комиссия | 0,4 GRAM с баланса аккаунта BoostUp. | Бесплатно. |
+| Комиссия | 0,55 GRAM с баланса аккаунта BoostUp. | Бесплатно. |
 | Скорость | Минуты (релейер отправляет подарок в Telegram). | Мгновенно. |
 
 ### Способ A: на Telegram игрока
@@ -52,6 +52,7 @@ Idempotency-Key: <уникальный>
 Подарки из каталога (`GET /lots`) принадлежат маркету, а не BoostUp. Чтобы выдать такой подарок, его сначала покупают, и только потом выводят.
 
 1. `GET /lots?collection=<id>&source=market` (или без `collection` для всех коллекций) → выберите лот, возьмите `lot_id` и `price`.
+   С `collection` выдаются все лоты коллекции постранично (`page`, `limit` до 50, `has_more`), с фильтрами прямо на маркете: `model`, `backdrop`, `symbol` (несколько значений через запятую, регистр не важен) и `sort` = `price_asc` | `price_desc` | `number_asc` | `number_desc`. Пример: `GET /lots?collection=Hoarse Horse&backdrop=Black&model=Automaton&page=1&limit=50`. Сначала идут лоты игроков Crafter, затем лоты маркета.
 2. `POST /buy` с `Idempotency-Key` и телом `{"lot_id": "…", "max_price": "<цена с запасом>"}`.
 3. Ответ:
    - **200 `done`** — куплено. В `result.gift.gift_id` номер подарка, он уже в инвентаре BoostUp. Переходите к выводу (способ A или B).
@@ -79,6 +80,35 @@ Idempotency-Key: <уникальный>
 - Один и тот же `Idempotency-Key` с тем же телом всегда возвращает сохранённый результат и ничего не делает второй раз. Поэтому после обрыва связи повторите запрос с тем же ключом или спросите `/operations/<ключ>`.
 - Лимит: **30 запросов за 10 секунд** на ключ. При `429` ждите `Retry-After` (10 секунд). Опрашивайте не чаще раза в 2 секунды.
 - Состояние «Выдаём подарок» в вашем интерфейсе должно заканчиваться только на `done`, `failed` или `review` (а `processing` продолжает опрос с лимитом по времени).
+
+---
+
+## 3a. Состояние релейера: готов / не готов
+
+Вывод в Telegram (способ A) делает релейер Crafter, а Telegram разрешает сессии передавать подарки, только когда ей больше 7 дней. Перед выводом (и для баннера у себя в интерфейсе) смотрите:
+
+```
+GET /relayer
+→ {"ok": true, "relayer": {"state": "ready" | "not_ready", "ready": true|false, "reason": null | "not_connected" | "session_invalid" | "session_age_unknown" | "session_too_new",
+   "message": "…", "withdrawals_to_telegram": true|false, "session_age_days": 9.2, "ready_at": null | <unix>, "ready_in_seconds": 0, "checked": <unix>}}
+```
+
+- `ready`: подарки выводятся в Telegram.
+- `not_ready`: вывести подарок с маркета в Telegram сейчас нельзя, предупредите игрока. Способ B (`POST /transfer` в инвентарь Crafter) работает как обычно.
+- Это только информация: `POST /withdraw` не блокируется, но при `not_ready` в ответе есть поле `warning`. Тот же объект `relayer` есть в `GET /account` и в ответе `POST /withdraw`.
+- При смене состояния Crafter шлёт на адрес webhook BoostUp событие `relayer.status` (заголовок `X-Crafter-Event: relayer.status`, подпись как у `deposit.delivered`): `{"event": "relayer.status", "sent": <unix>, "relayer": {…}}`.
+
+---
+
+## 3b. Новые коллекции
+
+Каталог живой. Новая коллекция маркета (например, **Hoarse Horse**) сама появляется в `GET /collections`, `GET /models` и `GET /lots`, обычно в течение 3 минут после выхода. Не держите список коллекций и моделей у себя дольше нескольких минут.
+
+Когда появляется новая коллекция, на адрес webhook BoostUp приходит событие `collection.added` (заголовок `X-Crafter-Event: collection.added`, подпись как у `deposit.delivered`, `floor` в GRAM):
+
+```
+{"event": "collection.added", "sent": <unix>, "collection": {"id": "5956308547863052791", "name": "Hoarse Horse", "image": "https://…", "floor": "169.99"}}
+```
 
 ---
 

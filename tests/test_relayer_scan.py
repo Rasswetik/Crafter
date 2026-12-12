@@ -120,3 +120,30 @@ def test_a_message_is_not_sent_again_when_telegram_does_not_answer(monkeypatch):
     monkeypatch.setattr(telegram_bot, 'bot_api', refuses_premium)
     telegram_bot.send_message('t', {'chat_id': 1, 'parse_mode': 'HTML', 'text': '🎁 Подарок'})
     assert len(refused) == 2 and '<tg-emoji' in refused[0] and '<tg-emoji' not in refused[1]            # a refusal still falls back to the plain text
+
+
+def test_unregistered_sender_is_reminded_and_credited_after_opening_bot(relayer, monkeypatch):
+    held, sent, client = relayer
+    hints = []
+    monkeypatch.setitem(client.application.extensions, 'crafter_boostup_start_hint',
+                        lambda uid, gift: hints.append((uid, gift['id'])))
+    with sqlite3.connect(client.application.config['DATABASE']) as db:
+        db.execute("INSERT INTO settings VALUES ('telegram_bot',?)",
+                   (json.dumps({'bot_id': 123, 'secret': 'secret', 'username': 'crafter_app',
+                                'app_url': 'https://crafter.example'}),))
+    held.append(entry(88, int(time.time()) - 60))
+    assert scan(client)['credited'] == 0
+    assert scan(client)['credited'] == 0
+    assert hints == [(88, GIFT_ID)]
+    assert rows(client, 'SELECT status,recipient_id FROM telegram_gift_receipts') == [('unmatched', None)]
+
+    event = {'update_id': 1, 'message': {'chat': {'id': 88, 'type': 'private'},
+                                        'from': {'id': 88, 'first_name': 'Player'}, 'text': '/start gift'}}
+    assert client.post('/api/telegram/webhook/123', json=event,
+                       headers={'X-Telegram-Bot-Api-Secret-Token': 'secret'}).status_code == 200
+    assert scan(client)['credited'] == 1
+    assert scan(client)['credited'] == 0
+    assert rows(client, 'SELECT status,recipient_id FROM telegram_gift_receipts') == [('credited', 88)]
+    assert rows(client, 'SELECT user_id,status FROM inventory WHERE nft_id=?', GIFT_ID) == [(88, 'unlisted')]
+    notices = [p for m, p in sent if m == 'sendMessage' and p['chat_id'] == 88 and 'Подарок получен' in p['text']]
+    assert len(notices) == 1

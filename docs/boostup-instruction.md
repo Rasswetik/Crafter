@@ -215,7 +215,7 @@ curl "https://craftertg.site/api/boostup/v1/deposits?status=delivered" \
 | Задача | Запрос |
 |---|---|
 | Найти подарок | `GET /inventory` или `GET /gifts/{gift_id}`, где `gift_id` из webhook |
-| Вывести в Telegram | `POST /withdraw` (комиссия вывода 0,4 GRAM с баланса аккаунта) |
+| Вывести в Telegram | `POST /withdraw` (комиссия вывода 0,55 GRAM с баланса аккаунта) |
 | Передать игроку Crafter | `POST /transfer`, в том числе с `"pay_withdraw_fee": true` |
 | Выставить на продажу | `POST /sell` |
 
